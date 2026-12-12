@@ -9,9 +9,19 @@
 
 namespace mailai {
 
+enum class InboxOrder { time, id };
+
 struct InboxQuery {
     std::optional<AccountId> account_id;
     std::optional<std::string> keyword{};
+    InboxOrder order{InboxOrder::time};
+    std::optional<std::int64_t> limit{};
+    std::int64_t offset{};
+
+    bool valid() const {
+        return (!limit || *limit > 0) && offset >= 0 &&
+               (order == InboxOrder::time || order == InboxOrder::id);
+    }
 };
 
 struct InboxItem {

@@ -157,7 +157,7 @@ void test_queries_preserve_records() {
     }
     expect(db.catalog() == catalog && db.rows("SELECT * FROM messages ORDER BY id") == messages &&
                db.rows("SELECT * FROM attachments ORDER BY mail_id,ordinal") == attachments &&
-               db.integer("PRAGMA user_version") == 1,
+               db.integer("PRAGMA user_version") == 2,
         "successful and missing details queries must preserve schema and records");
 }
 

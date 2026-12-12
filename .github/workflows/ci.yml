@@ -1,0 +1,66 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+        config: [Debug, Release, Sanitizers]
+    env:
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      PYTHONDONTWRITEBYTECODE: "1"
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libsqlite3-dev libcurl4-openssl-dev libgmime-3.0-dev libxml2-dev python3 openssl
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja pkgconf sqlite curl gmime libxml2 libffi openssl
+          echo "$(brew --prefix openssl)/bin" >> "$GITHUB_PATH"
+          echo "MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion)" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix libffi):$(brew --prefix sqlite):$(brew --prefix curl):$(brew --prefix libxml2):$(brew --prefix)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig:$(brew --prefix libxml2)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Build and test
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: |
+          if [ "$CONFIG" = Sanitizers ]; then
+            CONFIG=Debug
+            export CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          fi
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG"
+          cmake --build build/ci --parallel 3
+          cmake --build build/ci --target imap_live_probe
+          ctest --test-dir build/ci --output-on-failure
+          python3 tests/imap_live_probe_test.py "$PWD/build/ci/imap_live_probe"
+
+  format:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          brew install clang-format
+          clang-format --version
+          git ls-files -z -- 'include/*.h' 'src/*.h' 'src/*.hpp' 'src/*.cpp' 'tests/*.h' 'tests/*.cpp' |
+            xargs -0 clang-format --dry-run -Werror

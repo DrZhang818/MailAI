@@ -14,6 +14,10 @@ Task 7 早期本机回归中，Debug 与独立 Release 使用上述依赖，均�
 
 使用本机系统版本作为部署目标，程序未验证对较旧 macOS 的兼容性。当前完整阶段代码尚未在 Linux 执行。
 
+## 阶段 2.5 本机复核
+
+2026-12-12 在 macOS 27.2.1 上使用 Apple Clang 21.0.0、CMake 4.4.5 和 Ninja 1.13.2。CMake 选中了 Homebrew 的 SQLite 3.54.1、libcurl 8.23.0、GMime 3.2.15 和 libxml2 2.15.4。辅助工具为 Python 3.14.10、OpenSSL 4.1.0 和 clang-format 23.1.4。当前依赖下限不变。README 的 Ubuntu 示例采用 26.04，未在本机验证 Linux 构建。构建、回环端口限制及离线验证结果见[阶段 2.5 进度](superpowers/plans/phase-02-reliability/progress.md)。
+
 ## 此前 WSL Ubuntu 验证
 
 下表与后文保留此前 WSL Ubuntu 的实测记录，不能视为 macOS 的版本数据。

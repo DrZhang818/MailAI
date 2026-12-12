@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "app/sync_source.h"
+#include "mail/imap_protocol.h"
 #include "mailai/store.h"
 #include "store_test_support.h"
 
@@ -53,13 +54,16 @@ struct ScriptedSource {
     std::map<std::uint32_t, std::string> raw_overrides;
     std::vector<std::uint32_t> requested;
     std::size_t snapshots{};
+    DiscoveryRequest last_request;
     std::function<void(const RemoteKey&)> before_fetch;
 
     MailSource source() {
         return {
-            [&](const RuntimeConfig& settings) -> Result<MailboxSnapshot> {
+            [&](const RuntimeConfig& settings,
+                const DiscoveryRequest& request) -> Result<MailboxSnapshot> {
                 expect(settings.account.id == "school", "snapshot uses the configured account");
                 ++snapshots;
+                last_request = request;
                 if (snapshot_error)
                     return std::unexpected(*snapshot_error);
                 return snapshot;
@@ -126,7 +130,7 @@ void test_initial_limit_and_incremental_recovery() {
     expect(mail.requested.front() == 6 && mail.requested.back() == 25 &&
                mail.requested.size() == 20 && std::ranges::is_sorted(mail.requested),
         "initial sync should process the latest 20 unique UIDs in order");
-    expect_pending(store, {6, 7});
+    expect_pending(store, {6});
     expect(db.integer("SELECT retryable FROM sync_pending WHERE uid=8") == 0,
         "confirmed remote disappearance stops retries");
     expect(first->failures[0].key.uid == 6 && first->failures[1].key.uid == 7 &&
@@ -156,9 +160,23 @@ void test_initial_limit_and_incremental_recovery() {
     mail.raw_overrides.clear();
     mail.requested.clear();
     const auto second = sync_detail::sync_inbox(store, config(), mail.source(), 20);
-    expect_summary(second, 2, 4, 0);
-    expect(mail.requested == std::vector<std::uint32_t>{6, 7, 26, 27},
-        "only failed tasks and newly discovered messages should be downloaded");
+    expect_summary(second, 2, 2, 0);
+    expect(mail.requested == std::vector<std::uint32_t>{26, 27},
+        "deferred network failures and saved originals must not be fetched");
+    expect_pending(store, {6});
+    expect_summary(reparse_inbox(store), 0, 0, 1);
+    // 模拟旧解析器曾拒绝当前可以处理的原文，整个重试流程只使用缓存。
+    const RemoteKey key{"school", "INBOX", 77, 7};
+    auto failed_again = store.complete(
+        FetchedMail{key, -10, sample()}, std::unexpected(network_failure(ErrorCode::parse_error)));
+    expect(failed_again && *failed_again == failed_id, "reparse fixture should preserve ID");
+    expect_summary(reparse_inbox(store), 0, 1, 0);
+    expect_summary(reparse_inbox(store), 0, 0, 0);
+    expect(
+        mail.snapshots == 2 && mail.requested.size() == 2, "offline reparse must not contact IMAP");
+    mail.requested.clear();
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 70), 0, 1, 0);
+    expect(mail.requested == std::vector<std::uint32_t>{6}, "retry exactly when due");
     expect_pending(store, {});
     const auto repaired = store.find(failed_id);
     expect(repaired && repaired->parse_state == ParseState::parsed &&
@@ -170,11 +188,11 @@ void test_initial_limit_and_incremental_recovery() {
     expect(
         db.integer("SELECT count(*) FROM messages") == 21, "one record per successful remote key");
     mail.requested.clear();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 30), 0, 0, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 90), 0, 0, 0);
     expect(mail.requested.empty(), "repeat sync must not download completed or retired work");
     const auto state = store.state("school", "INBOX");
-    expect(state && state->last_discovered_uid == 27 && state->last_attempt_at == 30 &&
-               state->last_success_at == 30,
+    expect(state && state->last_discovered_uid == 27 && state->last_attempt_at == 90 &&
+               state->last_success_at == 90,
         "a successful no-op sync should refresh both timestamps");
 }
 
@@ -194,31 +212,33 @@ void test_history_backfill_keeps_incremental_sync_and_retries() {
     mail.failures.emplace(4, network_failure(ErrorCode::remote_gone));
     mail.requested.clear();
     expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 20, 2), 3, 1, 2);
+    expect(mail.last_request.known_count == 20, "extend history search by local cache size");
     expect(mail.requested == std::vector<std::uint32_t>{4, 5, 26},
         "history should fetch the newest missing older mail in addition to new arrivals");
     expect_pending(store, {5});
 
     mail.failures.clear();
     mail.requested.clear();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 30, 2), 2, 3, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 90, 2), 2, 3, 0);
+    expect(mail.last_request.known_count == 23, "count both paused and pending jobs");
     expect(mail.requested == std::vector<std::uint32_t>{2, 3, 5},
         "already pending or retired UIDs must not consume the history limit or be rescheduled");
     expect_pending(store, {});
 
     mail.requested.clear();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 40), 0, 0, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 100), 0, 0, 0);
     expect(mail.requested.empty(), "ordinary sync must still leave unrequested history alone");
 
     const auto all = std::numeric_limits<std::size_t>::max();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 50, all), 1, 1, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 110, all), 1, 1, 0);
     expect(mail.requested == std::vector<std::uint32_t>{1}, "all should fetch remaining history");
     mail.requested.clear();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 60, all), 0, 0, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 120, all), 0, 0, 0);
     expect(mail.requested.empty() && db.integer("SELECT count(*) FROM messages") == 25 &&
                db.integer("SELECT id FROM messages WHERE uid=6") == saved_id,
         "repeating all must not download cached mail or change stable local IDs");
     const auto state = store.state("school", "INBOX");
-    expect(state && state->last_discovered_uid == 26 && state->last_success_at == 60,
+    expect(state && state->last_discovered_uid == 26 && state->last_success_at == 120,
         "history backfill must not rewind incremental discovery");
 }
 
@@ -297,23 +317,113 @@ void test_disappeared_mail_preserves_local_record() {
     expect_summary(first, 1, 0, 1);
     expect(first->failures[0].error.mail_id.has_value(), "parse failure should have a local ID");
     const auto id = *first->failures[0].error.mail_id;
-    expect_pending(store, {101});
-
+    expect_pending(store, {});
     mail.snapshot.uids.clear();
     mail.failures.emplace(101, network_failure(ErrorCode::remote_gone));
     mail.requested.clear();
-    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 20), 0, 0, 1);
-    expect(mail.requested == std::vector<std::uint32_t>{101},
-        "old pending work is checked even when absent from the latest snapshot");
-    expect_pending(store, {});
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 20), 0, 0, 0);
+    expect(mail.requested.empty(), "a locally saved parse failure needs no server check");
+    expect_summary(reparse_inbox(store), 0, 0, 1);
     expect(db.integer("SELECT retryable FROM sync_pending WHERE uid=101") == 0,
-        "confirmed disappearance retires the pending job");
+        "empty originals are retained without scheduling new downloads");
     const auto retained = store.find(id);
     expect(retained && retained->parse_state == ParseState::failed,
         "remote disappearance must not remove an existing local mail");
     mail.requested.clear();
     expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 30), 0, 0, 0);
     expect(mail.requested.empty(), "retired jobs must not be retried again");
+}
+
+void test_slow_fetch_and_oversize() {
+    TempDirectory directory;
+    const auto path = directory.path() / "slow-fetch.sqlite3";
+    auto store = open_store(path);
+    ScriptedSource mail;
+    mail.snapshot.uids = {101, 102};
+    auto source = mail.source();
+    std::int64_t now = 10;
+    source.fetch = [&](const RuntimeConfig&, const RemoteKey& key) -> Result<FetchedMail> {
+        mail.requested.push_back(key.uid);
+        if (key.uid == 101) {
+            imap_detail::FetchTransfer transfer{key, key.uid_validity};
+            expect(!transfer.append_header("* 1 FETCH (UID 101 BODY[] {20971521}\r\n"),
+                "abort before accepting an oversized literal");
+            return transfer.finish();
+        }
+        now = 500;
+        return std::unexpected(network_failure());
+    };
+    source.now = [&] { return now; };
+    expect_summary(sync_detail::sync_inbox(store, config(), source, 10), 2, 0, 2);
+    Database db(path);
+    expect(db.integer("SELECT next_retry_at FROM sync_pending WHERE uid=102") == 560,
+        "a slow download must get the full delay after the last attempt");
+    for (auto t : {501, 530, 559}) {
+        now = t;
+        expect_summary(sync_detail::sync_inbox(store, config(), source, now), 0, 0, 0);
+    }
+    expect(mail.requested == std::vector<std::uint32_t>{101, 102} &&
+               db.integer("SELECT last_success_at FROM sync_state") == 559,
+        "paused mail must not block later successful syncs");
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 560), 0, 1, 0);
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 570, 0, true), 0, 1, 0);
+    expect(mail.requested == std::vector<std::uint32_t>{101, 102, 102, 101},
+        "only manual retry may download a previously oversized message");
+}
+
+void test_retry_policy_and_auth_pause() {
+    TempDirectory directory;
+    const auto path = directory.path() / "retry.sqlite3";
+    ScriptedSource mail;
+    mail.snapshot.uids = {101, 102, 103};
+    mail.failures.emplace(101, network_failure(ErrorCode::message_too_large));
+    mail.failures.emplace(102, network_failure());
+    mail.failures.emplace(103, network_failure(ErrorCode::remote_gone));
+    {
+        auto store = open_store(path);
+        expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 10), 3, 0, 3);
+        expect_pending(store, {102});
+    }
+    auto store = open_store(path);
+    Database db(path);
+    mail.requested.clear();
+    for (int now : {11, 69})
+        expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), now), 0, 0, 0);
+    expect(mail.requested.empty(), "restart must preserve pauses and delays");
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 70), 0, 0, 1);
+    expect(mail.requested == std::vector<std::uint32_t>{102} &&
+               db.integer("SELECT next_retry_at FROM sync_pending WHERE uid=102") == 190 &&
+               db.integer("SELECT attempt_count FROM sync_pending WHERE uid=102") == 2,
+        "second network retry doubles the delay");
+    mail.failures.clear();
+    mail.requested.clear();
+    expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 80, 0, true), 0, 2, 0);
+    expect(mail.requested == std::vector<std::uint32_t>{101, 102},
+        "explicit retry includes oversized and deferred jobs but never deleted mail");
+    mail.snapshot.uids = {104, 105};
+    mail.requested.clear();
+    mail.failures.emplace(104, network_failure(ErrorCode::auth_error));
+    const auto denied = sync_detail::sync_inbox(store, config(), mail.source(), 90);
+    expect(!denied && denied.error().code == ErrorCode::auth_error &&
+               mail.requested == std::vector<std::uint32_t>{104},
+        "stop on first authentication failure");
+    const auto snapshots = mail.snapshots;
+    auto reopened = open_store(path);
+    mail.failures.clear();
+    expect(!sync_detail::sync_inbox(reopened, config(), mail.source(), 100) &&
+               mail.snapshots == snapshots,
+        "authentication pause survives restart without new requests");
+    mail.snapshot_error = network_failure();
+    expect(!sync_detail::sync_inbox(reopened, config(), mail.source(), 105, 0, true),
+        "a failed network connection does not verify credentials");
+    mail.snapshot_error.reset();
+    expect(!sync_detail::sync_inbox(reopened, config(), mail.source(), 106) &&
+               mail.snapshots == snapshots + 1,
+        "keep the account paused until authentication succeeds");
+    expect_summary(
+        sync_detail::sync_inbox(reopened, config(), mail.source(), 110, 0, true), 0, 2, 0);
+    expect_summary(sync_detail::sync_inbox(reopened, config(), mail.source(), 120), 0, 0, 0);
+    expect(db.integer("SELECT last_success_at FROM sync_state") == 120, "ordinary sync resumes");
 }
 
 void test_resume_after_interruption(bool after_one_success) {
@@ -489,6 +599,8 @@ void test_source_key_mismatch_and_outcome_failure() {
 int main() {
     try {
         test_initial_limit_and_incremental_recovery();
+        test_retry_policy_and_auth_pause();
+        test_slow_fetch_and_oversize();
         test_history_backfill_keeps_incremental_sync_and_retries();
         test_history_backfill_on_first_sync_and_reindex();
         test_uidvalidity_change_retires_old_range();

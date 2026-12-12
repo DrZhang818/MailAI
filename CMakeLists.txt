@@ -54,6 +54,7 @@ add_library(mailai_core STATIC
     src/store/sqlite_write.cpp
     src/store/sqlite_utils.cpp
     src/store/sqlite_rows.cpp
+    src/store/backup.cpp
     src/store/schema.cpp
     src/util/secure_fs.cpp
 )
@@ -166,6 +167,11 @@ if(APPLE)
     )
 endif()
 mailai_add_unit_test(store INTERNAL SOURCES tests/store_test.cpp LIBRARIES SQLite3::SQLite3)
+mailai_add_unit_test(migration INTERNAL
+    SOURCES tests/migration_test.cpp
+    LIBRARIES SQLite3::SQLite3
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/store"
+)
 mailai_add_unit_test(store_list SOURCES tests/store_list_test.cpp LIBRARIES SQLite3::SQLite3)
 mailai_add_unit_test(store_find SOURCES tests/store_find_test.cpp LIBRARIES SQLite3::SQLite3)
 mailai_add_unit_test(store_sync SOURCES tests/store_sync_test.cpp LIBRARIES SQLite3::SQLite3)
@@ -180,6 +186,7 @@ mailai_add_unit_test(data_dir_lock
     TIMEOUT 15
 )
 mailai_add_unit_test(mime SOURCES tests/mime_test.cpp WORKING_DIRECTORY "${MAILAI_MIME_FIXTURES}")
+mailai_add_unit_test(discovery INTERNAL SOURCES tests/discovery_test.cpp)
 mailai_add_unit_test(imap_snapshot INTERNAL SOURCES tests/imap_snapshot_test.cpp)
 mailai_add_unit_test(imap_internal_date INTERNAL SOURCES tests/imap_internal_date_test.cpp)
 mailai_add_unit_test(imap_fetch_protocol INTERNAL SOURCES tests/imap_fetch_protocol_test.cpp)
@@ -210,4 +217,5 @@ add_test(NAME cli_smoke
         "-DMAIL_ASSISTANT=$<TARGET_FILE:mail_assistant>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke.cmake"
 )
-mailai_add_python_test(cli_integration cli_integration_test.py 60 "$<TARGET_FILE:mail_assistant>")
+mailai_add_python_test(offline_reparse offline_reparse_test.py 30 "$<TARGET_FILE:mail_assistant>")
+mailai_add_python_test(cli_integration cli_integration_test.py 90 "$<TARGET_FILE:mail_assistant>")

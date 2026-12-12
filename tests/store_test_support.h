@@ -44,8 +44,8 @@ private:
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 class Database {
 public:
-    explicit Database(const std::filesystem::path& path,
-                      int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) {
+    explicit Database(
+        const std::filesystem::path& path, int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) {
         sqlite3* raw = nullptr;
         const int rc = sqlite3_open_v2(path.c_str(), &raw, flags, nullptr);
         db_.reset(raw);
@@ -96,9 +96,10 @@ public:
 private:
     static std::string column(sqlite3_stmt* statement, int c) {
         const auto* data = sqlite3_column_text(statement, c);
-        return data ? std::string{reinterpret_cast<const char*>(data),
-                                  static_cast<std::size_t>(sqlite3_column_bytes(statement, c))}
-                    : "<NULL>";
+        return data
+                   ? std::
+                         string{reinterpret_cast<const char*>(data), static_cast<std::size_t>(sqlite3_column_bytes(statement, c))}
+                   : "<NULL>";
     }
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db_{nullptr, &sqlite3_close_v2};
 };
@@ -113,8 +114,8 @@ inline void insert_account(const Database& db) {
         "INSERT INTO accounts VALUES ('school', 'Student''s 学校邮箱', 'student@example.invalid', "
         "'imap.example.invalid', 993, 'student', 'TEST_PASSWORD_REF', 'implicit')");
 }
-inline std::string replace_once(std::string source, std::string_view before,
-                                std::string_view after) {
+inline std::string replace_once(
+    std::string source, std::string_view before, std::string_view after) {
     const auto position = source.find(before);
     expect(position != std::string::npos, "schema mutation should match its fixture");
     source.replace(position, before.size(), after);

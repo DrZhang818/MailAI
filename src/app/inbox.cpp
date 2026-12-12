@@ -30,6 +30,13 @@ bool matches(const Mail& mail, const InboxQuery& query) {
 
 Result<std::vector<InboxItem>> list_inbox(
     const std::vector<Account>& accounts, const std::vector<Mail>& mails, const InboxQuery& query) {
+    if (!query.valid())
+        return std::unexpected(Error{
+            ErrorCode::invalid_argument,
+            error_message::common::invalid_query,
+            query.account_id,
+            std::nullopt
+        });
     if (query.account_id) {
         const auto account = std::ranges::find(accounts, *query.account_id, &Account::id);
         if (account == accounts.end()) {
@@ -69,13 +76,17 @@ Result<std::vector<InboxItem>> list_inbox(
         });
     }
 
-    std::ranges::sort(items, [](const InboxItem& a, const InboxItem& b) {
-        if (a.received_at_utc != b.received_at_utc) {
+    std::ranges::sort(items, [&](const InboxItem& a, const InboxItem& b) {
+        if (query.order == InboxOrder::time && a.received_at_utc != b.received_at_utc) {
             return a.received_at_utc > b.received_at_utc;
         }
         return a.id < b.id;
     });
 
+    const auto skip = std::min(items.size(), static_cast<std::size_t>(query.offset));
+    items.erase(items.begin(), items.begin() + skip);
+    if (query.limit && static_cast<std::size_t>(*query.limit) < items.size())
+        items.resize(static_cast<std::size_t>(*query.limit));
     return items;
 }
 

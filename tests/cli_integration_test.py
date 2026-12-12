@@ -132,6 +132,7 @@ def test_cli(executable, directory):
         assert "新增" in output and "成功" in output and "失败" in output
         assert "100" in error and "remote_gone" in error
         assert fixture.server.fetch_requests == 2 and not fixture.server.seen
+        assert fixture.server.search_commands[-1] == "SEARCH UID 101:4294967295"
         mail_id = verify_offline(executable, env, database)
         before = (len(fixture.server.connection_times), fixture.server.search_requests,
                   fixture.server.fetch_requests)
@@ -197,6 +198,77 @@ def test_history_cli(executable, directory):
             assert verify_offline(executable, env, database) == first_id
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT last_discovered_uid FROM sync_state").fetchone() == (200,)
+
+
+def test_large_mailbox(executable, directory):
+    data = directory / "large"
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory),
+           "MAILAI_DATA_DIR": str(data), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    with ImapFixture() as fixture:
+        sync_env = configure(env, fixture)
+        server = fixture.server
+        server.search_uids = list(range(2, 200001, 2))
+        server.available_uids = set(server.search_uids)
+        invoke(executable, sync_env, ["sync"], 0)
+        assert server.search_sizes == [1, 20]
+        assert server.fetch_uids == [str(uid) for uid in server.search_uids[-20:]]
+        server.search_sizes.clear()
+        invoke(executable, sync_env, ["sync"], 0)
+        assert server.search_sizes == [1] and server.fetch_requests == 20
+        server.search_uids.append(200007)
+        server.available_uids.add(200007)
+        server.search_sizes.clear()
+        invoke(executable, sync_env, ["sync"], 0)
+        assert server.search_sizes == [1, 1] and server.fetch_uids[-1] == "200007"
+        server.search_sizes.clear()
+        invoke(executable, sync_env, ["sync", "--history", "2"], 0)
+        assert server.search_sizes == [1, 23] and server.fetch_uids[-2:] == ["199958", "199960"]
+        # 新范围从更大的 UID 开始，旧发现水位不应触发新邮箱的全量扫描。
+        server.uid_validity = 78
+        server.search_uids = list(range(300001, 400001))
+        server.available_uids = set(server.search_uids)
+        server.search_sizes.clear()
+        invoke(executable, sync_env, ["sync"], 0)
+        assert server.search_sizes == [1, 20] and server.fetch_requests == 43
+        assert not server.seen and "SEARCH ALL" not in server.search_commands
+        with sqlite3.connect(data / "cache.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM messages WHERE historical=1").fetchone() == (23,)
+            assert db.execute("SELECT last_discovered_uid FROM sync_state").fetchone() == (400000,)
+
+
+def test_auth_pause(executable, directory):
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory),
+           "MAILAI_DATA_DIR": str(directory / "denied"),
+           "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    with ImapFixture() as fixture:
+        good = configure(env, fixture)
+        wrong = dict(good, MAILAI_FIXTURE_PASSWORD="synthetic-invalid")
+        _, error = invoke(executable, wrong, ["sync"], 1)
+        assert "auth_error" in error and "sync --retry" in error
+        assert "synthetic-invalid" not in error
+        _, error = invoke(executable, good, ["sync"], 1)
+        assert "sync --retry" in error and len(fixture.server.connection_times) == 1
+        invoke(executable, good, ["sync", "--retry"], 0)
+        invoke(executable, good, ["sync"], 0)
+        assert fixture.server.fetch_uids == ["101"] and not fixture.server.seen
+
+
+def test_manual_retry(executable, directory):
+    data = directory / "paused"
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory),
+           "MAILAI_DATA_DIR": str(data), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    with ImapFixture(raw=SAMPLE_MAIL.ljust(20 * 1024 * 1024 + 1, b"x")) as fixture:
+        sync_env = configure(env, fixture)
+        _, error = invoke(executable, sync_env, ["sync"], 1)
+        assert "message_too_large" in error
+        for args in (["sync"], ["sync"], ["sync", "--all"]):
+            invoke(executable, sync_env, args, 0)
+        assert fixture.server.fetch_requests == 1
+        with sqlite3.connect(data / "cache.sqlite3") as db:
+            assert db.execute("SELECT last_success_at IS NOT NULL FROM sync_state").fetchone() == (1,)
+        fixture.server.raw = SAMPLE_MAIL
+        invoke(executable, sync_env, ["sync", "--retry"], 0)
+        assert fixture.server.fetch_requests == 2 and not fixture.server.seen
 
 
 def test_cache_permissions(executable, directory):
@@ -335,6 +407,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mailai-cli-") as temporary:
         test_cli(sys.argv[1], pathlib.Path(temporary))
         test_history_cli(sys.argv[1], pathlib.Path(temporary))
+        test_large_mailbox(sys.argv[1], pathlib.Path(temporary))
+        test_manual_retry(sys.argv[1], pathlib.Path(temporary))
+        test_auth_pause(sys.argv[1], pathlib.Path(temporary))
         test_cache_permissions(sys.argv[1], pathlib.Path(temporary))
         if sys.platform == "darwin":
             login_home = pathlib.Path(temporary) / "login-home"

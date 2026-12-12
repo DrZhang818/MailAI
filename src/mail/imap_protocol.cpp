@@ -366,7 +366,7 @@ bool FetchTransfer::append_header(std::string_view data) {
             case FetchListEnd::literal:
                 literal_size = *fields.literal_size;
                 if (literal_size > max_raw_bytes)
-                    return fail(errors::fetch_too_large);
+                    return fail(errors::fetch_too_large, ErrorCode::message_too_large);
                 prefix_offset = headers.size();
                 literal_offset = headers.size() + data.size();
                 break;
@@ -505,7 +505,7 @@ Result<std::int64_t> parse_internal_date(std::string_view date, const AccountId&
 
 // 收件箱快照及临时服务故障的解析入口。
 Result<MailboxSnapshot> parse_mailbox_snapshot(
-    std::string_view response, const AccountId& account_id) {
+    std::string_view response, const AccountId& account_id, std::uint32_t inherited_validity) {
     auto fail = [&](const char* message) {
         return std::unexpected(Error{
             .code = ErrorCode::protocol_error,
@@ -517,6 +517,7 @@ Result<MailboxSnapshot> parse_mailbox_snapshot(
     };
 
     MailboxSnapshot snapshot;
+    snapshot.uid_validity = inherited_validity;
     bool has_search = false;
 
     // 1. 按行读取协议响应。
@@ -546,6 +547,10 @@ Result<MailboxSnapshot> parse_mailbox_snapshot(
                 }
                 snapshot.uids.push_back(*uid);
             }
+        } else if (tag == "*" && ascii_iequal(take_word(line), "EXISTS")) {
+            snapshot.exists = parse_u32(kind);
+            if (!snapshot.exists)
+                return fail(errors::missing_exists);
         }
     }
 
@@ -556,12 +561,93 @@ Result<MailboxSnapshot> parse_mailbox_snapshot(
     if (!has_search) {
         return fail(errors::missing_search);
     }
-    std::sort(snapshot.uids.begin(), snapshot.uids.end());
+    if (!std::ranges::is_sorted(snapshot.uids))
+        std::ranges::sort(snapshot.uids);
     snapshot.uids.erase(
         std::unique(snapshot.uids.begin(), snapshot.uids.end()), snapshot.uids.end());
 
     // 5. 返回收件箱快照。
     return snapshot;
+}
+
+Result<MailboxSnapshot> discover_uids(
+    const DiscoveryRequest& request, const AccountId& account_id, const Search& search) {
+    if (!request.initial_limit || !search)
+        return std::unexpected(Error{
+            ErrorCode::invalid_argument,
+            errors::invalid_discovery,
+            account_id,
+            {},
+            errors::snapshot_stage
+        });
+
+    // 先用一封邮件确认 UIDVALIDITY 和 EXISTS，避免用旧水位扫描新邮箱。
+    auto latest = search("UID SEARCH UID *");
+    if (!latest)
+        return latest;
+    if (!latest->exists || latest->uids.size() != (*latest->exists == 0 ? 0U : 1U))
+        return std::unexpected(Error{
+            ErrorCode::protocol_error,
+            errors::missing_exists,
+            account_id,
+            {},
+            errors::snapshot_stage
+        });
+    const std::size_t count = *latest->exists;
+    if (!count)
+        return latest;
+
+    auto follow = [&](const std::string& command) -> Result<MailboxSnapshot> {
+        auto page = search(command);
+        if (!page)
+            return page;
+        if (page->uid_validity != latest->uid_validity)
+            return std::unexpected(Error{
+                ErrorCode::protocol_error,
+                errors::uid_validity_changed,
+                account_id,
+                {},
+                errors::snapshot_stage
+            });
+        return page;
+    };
+    if (request.previous.uid_validity != latest->uid_validity) {
+        if (count == 1)
+            return latest;
+        const auto recent = std::min(request.initial_limit, count);
+        const auto older = std::min(request.history_limit, count - recent);
+        return follow("UID SEARCH " + std::to_string(count - recent - older + 1) + ":*");
+    }
+
+    // 只有最高 UID 超过水位才查询增量。即使水位为 UINT32_MAX 也不会溢出。
+    const auto cursor = request.previous.last_discovered_uid;
+    MailboxSnapshot result{latest->uid_validity, {}, latest->exists};
+    if (latest->uids.back() > cursor) {
+        auto page = follow("UID SEARCH UID " + std::to_string(cursor + 1) + ":4294967295");
+        if (!page)
+            return page;
+        result.uids = std::move(page->uids);
+        result.uids.erase(result.uids.begin(), std::ranges::upper_bound(result.uids, cursor));
+        if (page->exists)
+            result.exists = page->exists;
+    }
+
+    // 历史序号区间位于所有新邮件之前。多取至多本地已知数量，覆盖稀疏 UID
+    // 以及不占名额的已保存、待处理和已停止任务，最终名额由存储层判定。
+    if (!request.history_limit || !cursor || result.uids.size() >= *result.exists)
+        return result;
+    const auto end = *result.exists - result.uids.size();
+    const auto wanted = std::min(end, request.history_limit);
+    const auto width = wanted + std::min(end - wanted, request.known_count);
+    auto older =
+        follow("UID SEARCH " + std::to_string(end - width + 1) + ":" + std::to_string(end));
+    if (!older)
+        return older;
+    auto& ids = older->uids;
+    ids.erase(std::ranges::upper_bound(ids, cursor), ids.end());
+    ids.insert(ids.end(), result.uids.begin(), result.uids.end());
+    result.uids = std::move(ids);
+    return result;
 }
 
 bool has_service_unavailable(std::string_view response) {

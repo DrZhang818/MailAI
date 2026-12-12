@@ -77,7 +77,7 @@ void test_saved_state_filtering_and_integer_boundaries() {
     db.execute(R"sql(
         INSERT INTO accounts SELECT 'other',display_name,address,imap_host,imap_port,
             imap_username,credential_env,tls_mode FROM accounts WHERE id='school';
-        INSERT INTO sync_state VALUES
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES
             ('school','INBOX',100,42,0,-10),
             ('school','Archive',200,7,NULL,0),
             ('other','INBOX',4294967295,4294967295,-9223372036854775808,9223372036854775807),
@@ -125,7 +125,10 @@ void test_invalid_stored_fields_and_recovery() {
     seed(path);
     Database db(path);
     db.execute("PRAGMA ignore_check_constraints=ON");
-    db.execute("INSERT INTO sync_state VALUES ('school','INBOX',100,42,NULL,NULL)");
+    db.execute(
+        "INSERT INTO "
+        "sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_"
+        "success_at) VALUES ('school','INBOX',100,42,NULL,NULL)");
     auto store = SqliteStore::open(path, OpenMode::read_only);
     expect(store.has_value(), "invalid-value database should open with intact schema");
     constexpr std::array mutations{
@@ -231,7 +234,7 @@ void test_pending_filtering_order_and_persistence() {
     db.execute(R"sql(
         INSERT INTO accounts SELECT 'other',display_name,address,imap_host,imap_port,
             imap_username,credential_env,tls_mode FROM accounts WHERE id='school';
-        INSERT INTO sync_state VALUES
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES
             ('school','INBOX',100,44,0,-10),
             ('school','Archive',200,7,NULL,NULL),
             ('school','Empty',100,0,NULL,NULL),
@@ -295,7 +298,7 @@ void test_pending_owned_keys_with_embedded_nulls() {
         INSERT INTO accounts SELECT CAST(X'7363686F6F6C007461696C' AS TEXT),
             display_name,address,imap_host,imap_port,imap_username,credential_env,tls_mode
             FROM accounts WHERE id='school';
-        INSERT INTO sync_state VALUES (CAST(X'7363686F6F6C007461696C' AS TEXT),
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES (CAST(X'7363686F6F6C007461696C' AS TEXT),
             CAST(X'494E424F58007461696C' AS TEXT),100,41,NULL,NULL);
         INSERT INTO sync_pending(account_id,folder,uid_validity,uid)
             VALUES (CAST(X'7363686F6F6C007461696C' AS TEXT),
@@ -323,7 +326,10 @@ void test_pending_invalid_fields_and_recovery() {
     seed(path);
     Database db(path);
     db.execute("PRAGMA ignore_check_constraints=ON");
-    db.execute("INSERT INTO sync_state VALUES ('school','INBOX',100,44,NULL,NULL)");
+    db.execute(
+        "INSERT INTO "
+        "sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_"
+        "success_at) VALUES ('school','INBOX',100,44,NULL,NULL)");
     db.execute(
         "INSERT INTO sync_pending(account_id,folder,uid_validity,uid) VALUES "
         "('school','INBOX',100,41),('school','INBOX',100,43)");
@@ -444,8 +450,8 @@ void test_schedule_preserves_failed_jobs_and_never_moves_cursor_backwards() {
     seed(path);
     Database db(path);
     db.execute(R"sql(
-        INSERT INTO sync_state VALUES ('school','INBOX',100,10,0,-10);
-        INSERT INTO sync_pending VALUES
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES ('school','INBOX',100,10,0,-10);
+        INSERT INTO sync_pending(account_id,folder,uid_validity,uid,retryable,last_error_code,last_error_stage,last_error_message) VALUES
             ('school','INBOX',100,3,1,'network_error','imap.fetch','retry later'),
             ('school','INBOX',100,8,0,'remote_gone','imap.fetch','gone');
     )sql");
@@ -517,8 +523,8 @@ void test_schedule_history_skips_cached_and_preexisting_jobs() {
     seed(path);
     Database db(path);
     db.execute(R"sql(
-        INSERT INTO sync_state VALUES ('school','INBOX',100,8,0,-10);
-        INSERT INTO sync_pending VALUES
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES ('school','INBOX',100,8,0,-10);
+        INSERT INTO sync_pending(account_id,folder,uid_validity,uid,retryable,last_error_code,last_error_stage,last_error_message) VALUES
             ('school','INBOX',100,7,1,'network_error','imap.fetch','retry later'),
             ('school','INBOX',100,6,0,'remote_gone','imap.fetch','gone');
         INSERT INTO messages
@@ -590,7 +596,7 @@ void test_schedule_new_uidvalidity_preserves_history_and_other_folders() {
     db.execute(R"sql(
         INSERT INTO accounts SELECT 'other',display_name,address,imap_host,imap_port,
             imap_username,credential_env,tls_mode FROM accounts WHERE id='school';
-        INSERT INTO sync_state VALUES
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES
             ('school','INBOX',100,10,0,-10),
             ('school','Archive',100,55,NULL,NULL),
             ('other','INBOX',100,12,NULL,NULL);
@@ -630,7 +636,7 @@ void test_schedule_rolls_back_progress_jobs_and_history_after_insert_failure() {
     seed(path);
     Database db(path);
     db.execute(R"sql(
-        INSERT INTO sync_state VALUES ('school','INBOX',100,7,0,-10);
+        INSERT INTO sync_state(account_id,folder,uid_validity,last_discovered_uid,last_attempt_at,last_success_at) VALUES ('school','INBOX',100,7,0,-10);
         INSERT INTO sync_pending(account_id,folder,uid_validity,uid) VALUES ('school','INBOX',100,1);
         INSERT INTO messages
             (id,account_id,folder,uid_validity,uid,sender,subject,body,received_at_utc,raw,parse_state)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <ctime>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -43,7 +44,18 @@ public:
 
     Result<std::vector<RemoteKey>> pending(const AccountId& account_id, std::string_view folder);
 
-    Status schedule(const AccountId& account_id,
+    Result<std::size_t> known_count(
+        const AccountId& account_id, std::string_view folder, std::uint32_t uid_validity);
+
+    Result<bool> auth_paused(const AccountId& account_id, std::string_view folder);
+
+    Result<std::vector<RemoteKey>> due_downloads(
+        const AccountId& account_id, std::string_view folder, std::int64_t now, bool retry);
+
+    Result<std::vector<MailId>> failed_parses();
+
+    // 返回本次真正插入的任务数，包含历史补收。
+    Result<std::size_t> schedule(const AccountId& account_id,
         std::string_view folder,
         const MailboxSnapshot& snapshot,
         std::size_t initial_limit,
@@ -53,9 +65,13 @@ public:
     // 只有解析和持久化均成功时，才将邮件计为同步成功。
     Result<MailId> complete(const FetchedMail& mail, const Result<ParsedMail>& parsed);
 
-    Status fail(const RemoteKey& key, const Error& error);
+    Status fail(
+        const RemoteKey& key, const Error& error, std::int64_t failed_at = std::time(nullptr));
 
-    Status record_outcome(const AccountId& account_id, std::string_view folder, const Result<SyncSummary>& outcome, std::int64_t attempted_at);
+    Status record_outcome(const AccountId& account_id,
+        std::string_view folder,
+        const Result<SyncSummary>& outcome,
+        std::int64_t attempted_at);
 
 private:
     explicit SqliteStore(sqlite3* db) noexcept;

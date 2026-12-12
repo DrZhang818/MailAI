@@ -88,14 +88,13 @@ using DecodedValue = typename std::invoke_result_t<Decoder, const SqlRow&>::valu
 // 借用数据库连接，在单次操作中统一 SQLite 操作和错误上下文。
 class SqlContext {
 public:
-    SqlContext(
-        sqlite3* db,
+    SqlContext(sqlite3* db,
         std::string_view stage,
         std::optional<AccountId> account_id = {},
-        std::optional<MailId> mail_id = {}
-    );
+        std::optional<MailId> mail_id = {});
 
-    std::unexpected<Error> fail(ErrorCode code, std::string_view message, std::optional<MailId> mail_id = {}) const;
+    std::unexpected<Error> fail(
+        ErrorCode code, std::string_view message, std::optional<MailId> mail_id = {}) const;
     std::unexpected<Error> fail(Error error) const;
 
     // 单条语句须绑定所有参数位置，使用 nullptr 绑定 SQL NULL。
@@ -105,8 +104,7 @@ public:
     // 每行必须提供完整的剩余参数，外层事务由调用方管理。
     template <std::ranges::input_range Rows>
     Status execute_many(
-        std::string_view sql, std::initializer_list<SqlValue> common, Rows&& rows
-    ) const;
+        std::string_view sql, std::initializer_list<SqlValue> common, Rows&& rows) const;
 
     Result<Transaction> begin(TransactionMode mode) const;
     Status commit(Transaction& transaction) const;
@@ -116,30 +114,26 @@ public:
     // 没有结果时返回空 optional，多于一行时返回存储错误。
     template <class Decoder>
     Result<std::optional<DecodedValue<Decoder>>> query_one(
-        std::string_view sql, std::initializer_list<SqlValue> values, Decoder decode
-    ) const;
+        std::string_view sql, std::initializer_list<SqlValue> values, Decoder decode) const;
 
     // 访问函数逐行处理结果，计数包含主动跳过的行。
     template <class Visitor>
     Result<std::size_t> scan(
-        std::string_view sql, std::initializer_list<SqlValue> values, Visitor visit
-    ) const;
+        std::string_view sql, std::initializer_list<SqlValue> values, Visitor visit) const;
 
     template <class Decoder>
     Result<std::vector<DecodedValue<Decoder>>> query_all(
-        std::string_view sql, std::initializer_list<SqlValue> values, Decoder decode
-    ) const;
+        std::string_view sql, std::initializer_list<SqlValue> values, Decoder decode) const;
 
 private:
     enum class BindMode { complete, prefix };
     using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 
-    Result<Statement> _prepare(
-        std::string_view sql,
+    Result<Statement> _prepare(std::string_view sql,
         std::initializer_list<SqlValue> values,
-        BindMode bind_mode = BindMode::complete
-    ) const;
-    Status _bind(const Statement& statement, int first_index, std::span<const SqlValue> values) const;
+        BindMode bind_mode = BindMode::complete) const;
+    Status _bind(
+        const Statement& statement, int first_index, std::span<const SqlValue> values) const;
     // 成功返回 false 表示查询已到达 SQLITE_DONE。
     Result<bool> _next(const Statement& statement) const;
     Status _finish(const Statement& statement) const;

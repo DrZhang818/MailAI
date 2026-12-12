@@ -16,7 +16,7 @@ enum class DataSource { cache, demo };
 struct MailServices {
     std::function<Result<std::vector<InboxItem>>(DataSource, const InboxQuery&)> list;
     std::function<Result<Mail>(DataSource, MailId)> find;
-    std::function<Result<SyncSummary>(std::size_t)> sync;
+    std::function<Result<SyncSummary>(SyncOptions)> sync;
     std::function<Result<Environment>()> login_defaults{};
     std::function<Status(const Environment&, std::string_view)> login{};
     std::function<Status()> logout{};

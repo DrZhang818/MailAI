@@ -20,6 +20,7 @@ struct RemoteKey {
 struct MailboxSnapshot {
     std::uint32_t uid_validity{};
     std::vector<std::uint32_t> uids;
+    std::optional<std::uint32_t> exists{};
 };
 
 struct FetchedMail {
@@ -33,6 +34,21 @@ struct SyncState {
     std::uint32_t last_discovered_uid{};
     std::optional<std::int64_t> last_attempt_at;
     std::optional<std::int64_t> last_success_at;
+};
+
+struct DiscoveryRequest {
+    SyncState previous;
+    std::size_t initial_limit{20};
+    std::size_t history_limit{};
+    // 仅用于有限补收。已缓存或已登记的邮件不占用补收名额。
+    std::size_t known_count{};
+};
+
+enum class SyncMode { normal, retry, reparse };
+
+struct SyncOptions {
+    std::size_t history_limit{};
+    SyncMode mode{SyncMode::normal};
 };
 
 struct SyncFailure {

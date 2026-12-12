@@ -24,7 +24,7 @@ class ExistsBeforeFetch(_Handler):
 class IdleDisconnectAfterSearch(_Handler):
     def _uid_command(self, tag, arguments):
         keep_open = super()._uid_command(tag, arguments)
-        if arguments.upper() == "SEARCH ALL":
+        if arguments.upper().startswith("SEARCH "):
             self.server.uid_validity = self.server.reconnect_validity
             self.transport.shutdown(socket.SHUT_WR)
             return False

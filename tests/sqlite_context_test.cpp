@@ -29,21 +29,28 @@ void test_values_are_copied_and_preserve_sqlite_types() {
     std::string text{"hello\0tail", 10};
     std::string bytes{"raw\0bytes", 9};
     expect(sql.execute("INSERT INTO samples VALUES (?1,?2,?3,?4,?5)",
-               {1, text, BlobView{bytes}, std::numeric_limits<std::int64_t>::max(), nullptr})
+                  {1, text, BlobView{bytes}, std::numeric_limits<std::int64_t>::max(), nullptr})
                .has_value(),
         "complete text and blob values should bind through the SQL interface");
     text.assign("changed");
     bytes.assign("changed");
-    expect(sql.execute("INSERT INTO samples VALUES (?1,?2,?3,?4,?5)",
+    expect(
+        sql.execute("INSERT INTO samples VALUES (?1,?2,?3,?4,?5)",
                {2, std::string_view{}, BlobView{}, std::numeric_limits<std::int64_t>::min(), true})
-               .has_value(),
+            .has_value(),
         "empty values, NULL and integer boundaries should bind without loss");
 
     expect(db.rows("SELECT hex(text_value),hex(blob_value),int_value,optional_value,"
                    "typeof(text_value),typeof(blob_value) FROM samples ORDER BY id") ==
                std::vector<std::vector<std::string>>{
-                   {"68656C6C6F007461696C", "726177006279746573", "9223372036854775807", "<NULL>", "text", "blob"},
-                   {"", "", "-9223372036854775808", "1", "text", "blob"}},
+                   {"68656C6C6F007461696C",
+                       "726177006279746573",
+                       "9223372036854775807",
+                       "<NULL>",
+                       "text",
+                       "blob"},
+                   {"", "", "-9223372036854775808", "1", "text", "blob"}
+               },
         "binding must preserve complete bytes, SQLite types and integer values");
 }
 
@@ -72,12 +79,15 @@ void test_batch_prepares_once_and_copies_common_parameters() {
     db.execute("CREATE TABLE jobs(scope TEXT NOT NULL, uid INTEGER PRIMARY KEY)");
     const SqlContext sql{db.get(), "storage.test", "school"};
     int prepared = 0;
-    expect(sqlite3_set_authorizer(db.get(), [](void* count, int action, const char* table,
-               const char*, const char*, const char*) {
-               if (action == SQLITE_INSERT && table && std::string_view{table} == "jobs")
-                   ++*static_cast<int*>(count);
-               return SQLITE_OK;
-           }, &prepared) == SQLITE_OK,
+    expect(
+        sqlite3_set_authorizer(
+            db.get(),
+            [](void* count, int action, const char* table, const char*, const char*, const char*) {
+                if (action == SQLITE_INSERT && table && std::string_view{table} == "jobs")
+                    ++*static_cast<int*>(count);
+                return SQLITE_OK;
+            },
+            &prepared) == SQLITE_OK,
         "preparation observer should install");
 
     std::string scope = "INBOX";
@@ -94,17 +104,20 @@ void test_batch_prepares_once_and_copies_common_parameters() {
                std::vector<std::vector<std::string>>{{"INBOX", "7"}, {"INBOX", "8"}},
         "reset must retain copied common parameters while each row changes its suffix");
 
-    expect_failure(sql.execute("INSERT INTO jobs VALUES (?1,?2)", {"INBOX", 9, 10}), "storage.test");
+    expect_failure(
+        sql.execute("INSERT INTO jobs VALUES (?1,?2)", {"INBOX", 9, 10}), "storage.test");
     expect(sql.execute("INSERT INTO jobs VALUES (?1,?2)", {"INBOX", 9}).has_value(),
         "a failed bind must not prevent later valid execution");
-    expect_failure(sql.execute_many("INSERT INTO jobs VALUES (?1,?2)", {"INBOX"}, rows), "storage.test");
+    expect_failure(
+        sql.execute_many("INSERT INTO jobs VALUES (?1,?2)", {"INBOX"}, rows), "storage.test");
     expect(sql.execute("INSERT INTO jobs VALUES (?1,?2)", {"INBOX", 10}).has_value(),
         "a batch constraint failure must leave the connection usable");
 }
 
 void test_batch_row_shape_and_transaction_recovery() {
     Database db(":memory:");
-    db.execute("CREATE TABLE jobs(scope TEXT NOT NULL, uid INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+    db.execute(
+        "CREATE TABLE jobs(scope TEXT NOT NULL, uid INTEGER PRIMARY KEY, label TEXT NOT NULL)");
     const SqlContext sql{db.get(), "storage.test", "school"};
     constexpr auto insert = "INSERT INTO jobs VALUES (?1,?2,?3)";
     const std::vector<std::vector<SqlValue>> incomplete{{1, "first"}, {2}};
@@ -125,8 +138,10 @@ void test_batch_row_shape_and_transaction_recovery() {
         "each batch row must replace all varying parameters");
 
     const std::vector<std::array<SqlValue, 2>> empty;
-    expect(sql.execute_many(insert, {"INBOX"}, empty).has_value(), "an empty batch should perform no writes");
-    expect_failure(sql.execute_many("INSERT INTO missing VALUES (?1,?2)", {}, empty), "storage.test");
+    expect(sql.execute_many(insert, {"INBOX"}, empty).has_value(),
+        "an empty batch should perform no writes");
+    expect_failure(
+        sql.execute_many("INSERT INTO missing VALUES (?1,?2)", {}, empty), "storage.test");
 }
 
 void test_query_and_execution_errors_keep_context() {
@@ -178,8 +193,10 @@ struct Sample {
 
 Result<Sample> decode_sample(const SqlRow& row) {
     Sample sample;
-    auto decoded = row.read(sample.text, sample.integer, sample.optional, sample.uid, sample.size, sample.flag);
-    if (!decoded) return std::unexpected(decoded.error());
+    auto decoded = row.read(
+        sample.text, sample.integer, sample.optional, sample.uid, sample.size, sample.flag);
+    if (!decoded)
+        return std::unexpected(decoded.error());
     return sample;
 }
 
@@ -191,13 +208,16 @@ void test_typed_queries_preserve_values_and_own_their_results() {
         auto result = sql.query_one(
             "SELECT CAST(X'610062' AS TEXT), -9223372036854775808, NULL, "
             "4294967295, 9223372036854775807, 1",
-            {}, decode_sample);
+            {},
+            decode_sample);
         expect(result && result->has_value(), "one row should decode into an owned result");
         saved = std::move(*result);
 
-        auto optional_values = sql.query_all(
-            "SELECT NULL UNION ALL SELECT 0 UNION ALL SELECT -1", {}, decode_scalar<std::optional<std::int64_t>>);
-        expect(optional_values && *optional_values == std::vector<std::optional<std::int64_t>>{std::nullopt, 0, -1},
+        auto optional_values = sql.query_all("SELECT NULL UNION ALL SELECT 0 UNION ALL SELECT -1",
+            {},
+            decode_scalar<std::optional<std::int64_t>>);
+        expect(optional_values && *optional_values ==
+                                      std::vector<std::optional<std::int64_t>>{std::nullopt, 0, -1},
             "optional decoding must distinguish NULL from zero and negative values");
 
         auto missing = sql.query_one("SELECT 1 WHERE 0", {}, decode_scalar<std::int64_t>);
@@ -218,16 +238,24 @@ void test_typed_queries_reject_bad_rows_and_extra_results() {
         expect_failure(sql.query_one(query, {}, decode_scalar<std::int64_t>), "storage.test");
     }
     expect_failure(sql.query_one("SELECT -1", {}, decode_scalar<std::uint64_t>), "storage.test");
-    expect_failure(sql.query_one("SELECT 4294967296", {}, decode_scalar<std::uint32_t>), "storage.test");
+    expect_failure(
+        sql.query_one("SELECT 4294967296", {}, decode_scalar<std::uint32_t>), "storage.test");
     expect_failure(sql.query_one("SELECT 2", {}, decode_scalar<bool>), "storage.test");
     expect_failure(sql.query_one("SELECT X'61'", {}, decode_scalar<std::string>), "storage.test");
-    expect_failure(sql.query_one("SELECT 1 UNION ALL SELECT 2", {}, decode_scalar<std::int64_t>), "storage.test");
+    expect_failure(sql.query_one("SELECT 1 UNION ALL SELECT 2", {}, decode_scalar<std::int64_t>),
+        "storage.test");
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        expect_failure(sql.query_all("SELECT 1 UNION ALL SELECT 'bad'", {}, decode_scalar<std::int64_t>), "storage.test");
-        expect_failure(sql.query_all("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)", {}, decode_scalar<std::int64_t>), "storage.test");
+        expect_failure(
+            sql.query_all("SELECT 1 UNION ALL SELECT 'bad'", {}, decode_scalar<std::int64_t>),
+            "storage.test");
+        expect_failure(sql.query_all("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)",
+                           {},
+                           decode_scalar<std::int64_t>),
+            "storage.test");
         auto recovered = sql.query_one("SELECT 7", {}, decode_scalar<std::int64_t>);
-        expect(recovered && *recovered == 7, "decode and execution failures must leave the connection usable");
+        expect(recovered && *recovered == 7,
+            "decode and execution failures must leave the connection usable");
     }
 }
 }  // namespace

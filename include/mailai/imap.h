@@ -18,8 +18,8 @@ public:
     ImapSession(const ImapSession&) = delete;
     ImapSession& operator=(const ImapSession&) = delete;
 
-    // 读取 INBOX 的 UIDVALIDITY 和 UID 列表，不修改邮件标记。
-    Result<MailboxSnapshot> read_mailbox_snapshot();
+    // 读取 INBOX 的 UIDVALIDITY 和指定范围的 UID，不修改邮件标记。
+    Result<MailboxSnapshot> read_mailbox_snapshot(const DiscoveryRequest& request = {});
 
     // 下载指定的 INBOX 邮件及其 INTERNALDATE，不改变已读状态。
     Result<FetchedMail> fetch_mail(const RemoteKey& key);
@@ -29,7 +29,7 @@ private:
     std::unique_ptr<State> state_;
 };
 
-// 读取 INBOX 的 UIDVALIDITY 和 UID 列表，不修改邮件标记。
+// 读取 INBOX 的 UIDVALIDITY 和指定范围的 UID，不修改邮件标记。
 // 临时网络故障最多重试两次，每次重新连接并使用配置的超时。
 Result<MailboxSnapshot> read_mailbox_snapshot(const RuntimeConfig& config);
 

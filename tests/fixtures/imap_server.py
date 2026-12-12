@@ -40,6 +40,9 @@ class _Server(socketserver.ThreadingTCPServer):
         self.allow_starttls = allow_starttls
         self.search_requests = 0
         self.search_uids = None
+        self.search_commands = []
+        self.search_sizes = []
+        self.available_uids = {101}
         self.uid_validity = uid_validity
         self.fetch_mode = fetch_mode
         self.fetch_requests = 0
@@ -123,7 +126,8 @@ class _Handler(socketserver.BaseRequestHandler):
             self.selected = True
             self.read_only = command == "EXAMINE"
             self.server.select_validities.append(self.server.uid_validity)
-            count = int(self.server.raw is not None)
+            count = (len(set(self.server.search_uids)) if self.server.search_uids is not None
+                     else int(self.server.raw is not None))
             access = "READ-ONLY" if self.read_only else "READ-WRITE"
             validity = (f"* OK [UIDVALIDITY {self.server.uid_validity}] UIDs valid\r\n"
                         if self.server.uid_validity is not None else "")
@@ -166,7 +170,8 @@ class _Handler(socketserver.BaseRequestHandler):
 
     def _uid_command(self, tag, arguments):
         upper = arguments.upper()
-        if upper == "SEARCH ALL":
+        if upper.startswith("SEARCH "):
+            self.server.search_commands.append(upper)
             self.server.search_requests += 1
             mode = self.server.search_mode
             if (self.server.search_failures is not None and
@@ -188,10 +193,20 @@ class _Handler(socketserver.BaseRequestHandler):
                 return False
             if mode == "timeout":
                 time.sleep(2)
-            if self.server.search_uids is None:
-                ids = " 101" if self.server.raw is not None else ""
-            else:
-                ids = "".join(f" {uid}" for uid in self.server.search_uids)
+            uids = self.server.search_uids
+            if uids is None:
+                uids = [101] if self.server.raw is not None else []
+            uids = sorted(set(uids))
+            if upper == "SEARCH UID *":
+                uids = uids[-1:]
+            elif upper.startswith("SEARCH UID "):
+                lo, hi = map(int, upper.split()[2].split(":"))
+                uids = [uid for uid in uids if lo <= uid <= hi]
+            elif upper != "SEARCH ALL":
+                lo, hi = upper.split()[1].split(":")
+                uids = uids[int(lo)-1:None if hi == "*" else int(hi)]
+            self.server.search_sizes.append(len(uids))
+            ids = "".join(f" {uid}" for uid in uids)
             self._send(f"* SEARCH{ids}\r\n{tag} OK UID SEARCH completed\r\n")
         elif upper.startswith("FETCH "):
             fields = upper.split(maxsplit=2)
@@ -214,8 +229,8 @@ class _Handler(socketserver.BaseRequestHandler):
                 return True
             if mode == "timeout":
                 time.sleep(2)
-            if fields[1] == "101" and self.server.raw is not None:
-                if not self._fetch(fields[2], mode):
+            if int(fields[1]) in self.server.available_uids and self.server.raw is not None:
+                if not self._fetch(fields[2], mode, fields[1]):
                     return False
             if mode == "unavailable-after-body":
                 self.server.failure_times.append(time.monotonic())
@@ -226,11 +241,11 @@ class _Handler(socketserver.BaseRequestHandler):
             self._send(f"{tag} BAD Unsupported fixture UID command\r\n")
         return True
 
-    def _fetch(self, items, mode):
+    def _fetch(self, items, mode, uid):
         body = ("BODY.PEEK[]" in items or "BODY[]" in items) and mode != "missing-body"
         if "BODY[]" in items and not self.read_only:
             self.server.seen = True
-        fields = ["UID 102" if mode == "wrong-uid" else "UID 101"]
+        fields = ["UID 102" if mode == "wrong-uid" else f"UID {uid}"]
         if "FLAGS" in items:
             flags = "\\Seen" if self.server.seen else ""
             fields.append(f"FLAGS ({flags})")

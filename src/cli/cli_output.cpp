@@ -8,6 +8,8 @@
 #include <string_view>
 #include <utility>
 
+#include "mailai/error_message.h"
+
 namespace mailai::cli {
 namespace {
 
@@ -62,13 +64,16 @@ void print_help(std::ostream& out) {
     out << "Usage:\n"
            "  mail_assistant login [--advanced]\n"
            "  mail_assistant logout\n"
-           "  mail_assistant sync [--history <count> | --all]\n"
-           "  mail_assistant [--demo] inbox [--account <id|all>]\n"
-           "  mail_assistant [--demo] find <keyword>\n"
+           "  mail_assistant sync [--history <count> | --all | --retry | --reparse]\n"
+           "  mail_assistant [--demo] inbox [--account <id|all>] [--sort id|time] [--limit N] "
+           "[--offset N]\n"
+           "  mail_assistant [--demo] find <keyword> [--sort id|time] [--limit N] [--offset N]\n"
            "  mail_assistant [--demo] show <mail-id>\n"
            "  mail_assistant --help\n"
            "login 交互配置账号（默认仅询问邮箱和密码，--advanced 可自定义服务器与目录）；logout "
            "清除登录凭据并保留邮件缓存。\n"
+           "sync --retry 恢复认证并重试暂停或延期的下载，--reparse 仅重新解析缓存原文。\n"
+           "列表默认按 ID 升序，--sort time 按时间从新到旧，--offset 跳过指定条数。\n"
            "默认读取本地缓存；--demo 仅查看虚构邮件。\n";
 }
 
@@ -167,6 +172,10 @@ void print_sync_summary(std::ostream& out, std::ostream& err, const SyncSummary&
     for (const auto& failure : summary.failures) {
         err << "UID " << failure.key.uid << " (UIDVALIDITY " << failure.key.uid_validity << "): ";
         print_error(err, failure.error);
+        if (failure.error.code == ErrorCode::message_too_large)
+            err << error_message::sync::manual_retry << '\n';
+        if (failure.error.code == ErrorCode::parse_error)
+            err << error_message::sync::local_retry << '\n';
     }
 }
 

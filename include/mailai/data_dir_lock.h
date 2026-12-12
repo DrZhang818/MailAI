@@ -9,10 +9,8 @@ namespace mailai {
 
 class DataDirLock {
 public:
-    static Result<DataDirLock> acquire(
-        const std::filesystem::path& data_dir,
-        std::chrono::milliseconds wait = std::chrono::seconds{5}
-    );
+    static Result<DataDirLock> acquire(const std::filesystem::path& data_dir,
+        std::chrono::milliseconds wait = std::chrono::seconds{5});
 
     ~DataDirLock();
 
@@ -28,4 +26,4 @@ private:
     int fd_{-1};
 };
 
-} // namespace mailai
+}  // namespace mailai

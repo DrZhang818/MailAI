@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -12,7 +13,13 @@ namespace mailai::imap_detail {
 
 // 解析选择 INBOX 和查询 UID 时收到的协议响应。
 Result<MailboxSnapshot> parse_mailbox_snapshot(
-    std::string_view response, const AccountId& account_id);
+    std::string_view response, const AccountId& account_id, std::uint32_t inherited_validity = 0);
+
+using Search = std::function<Result<MailboxSnapshot>(const std::string&)>;
+
+// 查询序号仅用于划定最近的邮件范围，返回值始终使用服务器 UID。
+Result<MailboxSnapshot> discover_uids(
+    const DiscoveryRequest& request, const AccountId& account_id, const Search& search);
 
 // 将不含外层引号的 INTERNALDATE 转换为 UTC 时间戳（秒）。
 Result<std::int64_t> parse_internal_date(std::string_view date, const AccountId& account_id);

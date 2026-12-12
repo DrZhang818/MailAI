@@ -57,7 +57,7 @@ CliResult invoke(
             expect(source == DataSource::demo, "sample detail must use demo mode");
             return find_mail(input_mails, id);
         },
-        [](std::size_t) -> Result<SyncSummary> {
+        [](SyncOptions) -> Result<SyncSummary> {
             throw std::runtime_error("unexpected synchronization");
         }
     };
@@ -152,6 +152,15 @@ void test_id_order_and_full_subject() {
     };
     const auto result = invoke({"inbox"}, unordered);
     expect_success(result);
+    const auto newest = invoke({"inbox", "--sort", "time", "--limit", "1"}, unordered);
+    expect_success(newest);
+    expect(
+        contains(newest.out, "完整主题") && !contains(newest.out, "较早邮件"), "time before limit");
+    const auto next =
+        invoke({"find", "SENDER", "--offset", "1", "--limit", "1", "--sort", "id"}, unordered);
+    expect_success(next);
+    expect(contains(next.out, "完整主题") && !contains(next.out, "较早邮件"),
+        "filter, sort, then page");
     expect(result.out.find("\n2 ") < result.out.find("\n10 "), "IDs ascend independently of time");
     expect(std::count(result.out.begin(), result.out.end(), 'Q') == 123 &&
                contains(result.out, "完整主题"),
@@ -256,7 +265,7 @@ void test_validation_precedes_service_calls() {
             throw std::runtime_error("unexpected list");
         },
         [](DataSource, MailId) -> Result<Mail> { throw std::runtime_error("unexpected find"); },
-        [](std::size_t) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
+        [](SyncOptions) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
     };
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--help"}, {"sync", "--help"}, {"--demo", "--help"}
@@ -269,6 +278,15 @@ void test_validation_precedes_service_calls() {
              {"--demo"},
              {"--demo", "sync"},
              {"sync", "extra"},
+             {"sync", "--retry", "--all"},
+             {"sync", "--reparse", "--history", "2"},
+             {"inbox", "--sort", "date"},
+             {"inbox", "--sort", "id", "--sort", "time"},
+             {"find", "text", "--limit", "0"},
+             {"find", "text", "--limit", "2x"},
+             {"inbox", "--offset", "-1"},
+             {"inbox", "--offset", "0", "--offset", "2"},
+             {"inbox", "--limit", "9223372036854775808"},
              {"sync", "--history", "0"},
              {"sync", "--history", "-3"},
              {"sync", "--history", "3x"},
@@ -302,7 +320,7 @@ void test_cache_and_terminal_display() {
             expect(source == DataSource::cache && id == 42, "cache detail routing");
             return mail;
         },
-        [](std::size_t) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
+        [](SyncOptions) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
     };
     const auto list = invoke_with({"inbox", "--account", "school"}, services);
     const auto detail = invoke_with({"show", "42"}, services);
@@ -341,7 +359,7 @@ void test_narrow_and_styled_table() {
             };
         },
         [&](DataSource, MailId) -> Result<Mail> { return mail; },
-        [](std::size_t) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
+        [](SyncOptions) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
     };
     const auto narrow = invoke_with({"inbox"}, services, {84, false});
     expect_success(narrow);
@@ -402,7 +420,8 @@ void test_sync_exit_codes() {
         {{1, 0, 1, false, {item}}, 1}
     };
     for (const auto& [summary, code] : cases) {
-        services.sync = [&](std::size_t limit) {
+        services.sync = [&](SyncOptions options) {
+            const auto limit = options.history_limit;
             expect(limit == 0, "ordinary sync must not backfill history");
             return Result<SyncSummary>{summary};
         };
@@ -420,19 +439,21 @@ void test_sync_exit_codes() {
         if (summary.reindexed)
             expect(contains(result.out, "重新索引"), "range change is visible");
     }
-    services.sync = [&](std::size_t) { return Result<SyncSummary>{std::unexpected(failure)}; };
+    services.sync = [&](SyncOptions) { return Result<SyncSummary>{std::unexpected(failure)}; };
     expect_failure(invoke_with({"sync"}, services), 1);
 }
 
 void test_sync_history_options() {
     MailServices services;
-    services.sync = [](std::size_t limit) {
+    services.sync = [](SyncOptions options) {
+        const auto limit = options.history_limit;
         return Result<SyncSummary>{SyncSummary{limit == 42 ? 42U : 0U, 0, 0, false, {}}};
     };
     const auto history = invoke_with({"sync", "--history", "42"}, services);
     expect_success(history);
     expect(contains(history.out, "新增 42 封"), "history requests the specified count");
-    services.sync = [](std::size_t limit) {
+    services.sync = [](SyncOptions options) {
+        const auto limit = options.history_limit;
         expect(limit == std::numeric_limits<std::size_t>::max(), "all requests unlimited history");
         return Result<SyncSummary>{SyncSummary{}};
     };

@@ -1,7 +1,7 @@
 #include "cli.h"
 
-#include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <expected>
 #include <limits>
 #include <ostream>
@@ -24,22 +24,57 @@ struct Command {
     DataSource source{DataSource::cache};
     InboxQuery query;
     MailId id{};
-    std::size_t history_limit{};
+    SyncOptions options;
     bool advanced_login{};
 };
 
 using ParseResult = std::expected<Command, std::string_view>;
 
 ParseResult parse_inbox(std::span<const std::string> args, Command command) {
-    if (args.size() == 1)
-        return command;
-    if (args.size() != 3 || args[1] != "--account")
-        return std::unexpected(error_message::cli::inbox_usage);
-    const auto& account = args[2];
-    if (account.empty() || account.starts_with("--"))
-        return std::unexpected(error_message::cli::account_required);
-    if (account != "all")
-        command.query.account_id = account;
+    const bool find = args.front() == "find";
+    const auto* usage = find ? error_message::cli::find_usage : error_message::cli::inbox_usage;
+    if (find) {
+        if (args.size() < 2 || args[1].empty())
+            return std::unexpected(usage);
+        command.query.keyword = args[1];
+    }
+    command.query.order = InboxOrder::id;
+    bool account = false, order = false, offset = false;
+    for (std::size_t i = find ? 2 : 1; i < args.size(); i += 2) {
+        if (i + 1 >= args.size())
+            return std::unexpected(usage);
+        const auto& option = args[i];
+        const auto& value = args[i + 1];
+        if (!find && option == "--account" && !account) {
+            if (value.empty() || value.starts_with("--"))
+                return std::unexpected(error_message::cli::account_required);
+            account = true;
+            if (value != "all")
+                command.query.account_id = value;
+        } else if (option == "--sort" && !order) {
+            if (value != "id" && value != "time")
+                return std::unexpected(usage);
+            order = true;
+            command.query.order = value == "id" ? InboxOrder::id : InboxOrder::time;
+        } else if ((option == "--limit" && !command.query.limit) ||
+                   (option == "--offset" && !offset)) {
+            std::uint64_t n{};
+            const auto* end = value.data() + value.size();
+            auto [ptr, ec] = std::from_chars(value.data(), end, n);
+            if (ec != std::errc{} || ptr != end ||
+                n > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                (option == "--limit" && n == 0))
+                return std::unexpected(usage);
+            if (option == "--limit") {
+                command.query.limit = static_cast<std::int64_t>(n);
+            } else {
+                offset = true;
+                command.query.offset = static_cast<std::int64_t>(n);
+            }
+        } else {
+            return std::unexpected(usage);
+        }
+    }
     return command;
 }
 
@@ -59,16 +94,20 @@ ParseResult parse_sync(std::span<const std::string> args, Command command) {
         return std::unexpected(error_message::cli::demo_sync_forbidden);
     if (args.size() == 1)
         return command;
+    if (args.size() == 2 && (args[1] == "--retry" || args[1] == "--reparse")) {
+        command.options.mode = args[1] == "--retry" ? SyncMode::retry : SyncMode::reparse;
+        return command;
+    }
     if (args.size() == 2 && args[1] == "--all") {
-        command.history_limit = std::numeric_limits<std::size_t>::max();
+        command.options.history_limit = std::numeric_limits<std::size_t>::max();
         return command;
     }
     if (args.size() != 3 || args[1] != "--history")
         return std::unexpected(error_message::cli::sync_usage);
     const auto* begin = args[2].data();
     const auto* end = begin + args[2].size();
-    const auto [ptr, ec] = std::from_chars(begin, end, command.history_limit);
-    if (ec != std::errc{} || ptr != end || command.history_limit == 0)
+    const auto [ptr, ec] = std::from_chars(begin, end, command.options.history_limit);
+    if (ec != std::errc{} || ptr != end || command.options.history_limit == 0)
         return std::unexpected(error_message::cli::invalid_history_count);
     return command;
 }
@@ -110,12 +149,6 @@ ParseResult parse_command(std::span<const std::string> args) {
 
     switch (command.kind) {
         case CommandKind::inbox:
-            if (args.front() == "find") {
-                if (args.size() != 2 || args[1].empty())
-                    return std::unexpected(error_message::cli::find_usage);
-                command.query.keyword = args[1];
-                return command;
-            }
             return parse_inbox(args, command);
         case CommandKind::show:
             return parse_show(args, command);
@@ -149,7 +182,6 @@ int execute_inbox(const Command& command,
         print_error(err, result.error());
         return 1;
     }
-    std::ranges::sort(*result, {}, &InboxItem::id);
     print_inbox(out, command.source, *result, terminal);
     return 0;
 }
@@ -170,9 +202,12 @@ int execute_show(const Command& command,
 
 int execute_sync(
     const Command& command, const MailServices& services, std::ostream& out, std::ostream& err) {
-    auto result = services.sync(command.history_limit);
+    auto result = services.sync(command.options);
     if (!result) {
         print_error(err, result.error());
+        if (result.error().code == ErrorCode::auth_error &&
+            result.error().message != error_message::sync::auth_paused)
+            err << error_message::sync::auth_paused << '\n';
         return 1;
     }
     print_sync_summary(out, err, *result);

@@ -128,7 +128,7 @@ void test_complete_preserves_bytes_ids_and_replaces_attachments() {
 }
 
 template <class Store>
-void test_complete_parse_failure_remains_retryable_and_can_recover() {
+void test_complete_parse_failure_is_local_and_can_recover() {
     TempDirectory directory;
     const auto path = directory.path() / "complete-parse.sqlite3";
     seed(path);
@@ -151,8 +151,8 @@ void test_complete_parse_failure_remains_retryable_and_can_recover() {
     expect(db.rows("SELECT retryable,last_error_code,last_error_stage,last_error_message "
                    "FROM sync_pending") ==
                std::vector<std::vector<std::string>>(
-                   {{"1", "parse_error", "mime.charset", "unsupported charset"}}),
-        "parsing failure should persist a retryable job and its original diagnostic");
+                   {{"0", "parse_error", "mime.charset", "unsupported charset"}}),
+        "parsing failure should persist a local reparse job and its original diagnostic");
     const auto recovered = store->complete(mail, parsed_mail());
     expect_success(recovered, "a later successful parse should save");
     expect(*recovered == *saved, "parse recovery must retain the local ID");
@@ -335,6 +335,12 @@ void test_fail_records_errors_without_reactivating_removed_remote_mail() {
     expect_success(store->fail(fetched().key, gone), "remote disappearance should be recorded");
     expect_success(
         store->fail(fetched().key, network), "a repeated failure report should be supported");
+    auto late = network;
+    late.code = ErrorCode::message_too_large;
+    expect_success(store->fail(fetched().key, late), "late size notification");
+    auto manual = store->due_downloads("school", "INBOX", 100, true);
+    expect(manual && manual->size() == 1 && manual->front().uid == 2,
+        "a late failure must not allow manual download of a deleted message");
     const auto pending = store->pending("school", "INBOX");
     expect_success(pending, "remaining retryable jobs should be readable");
     expect(pending->size() == 1 && (*pending)[0].uid == 2 &&
@@ -402,15 +408,19 @@ void test_fail_uses_stable_error_names_and_rolls_back_on_sql_error() {
         {ErrorCode::auth_error, "auth_error"},
         {ErrorCode::network_error, "network_error"},
         {ErrorCode::protocol_error, "protocol_error"},
+        {ErrorCode::message_too_large, "message_too_large"},
         {ErrorCode::remote_gone, "remote_gone"},
         {ErrorCode::parse_error, "parse_error"},
         {ErrorCode::storage_error, "storage_error"},
         {ErrorCode::busy, "busy"}
     };
+    std::uint32_t uid = 0;
     for (const auto& [code, name] : codes) {
+        prepare_jobs(*store, {++uid});
         const Error error{code, "controlled failure", std::nullopt, std::nullopt, "test.fetch"};
-        expect_success(store->fail(fetched().key, error), "known error code should save");
-        expect(db.text("SELECT last_error_code FROM sync_pending") == name,
+        expect_success(store->fail(fetched(uid).key, error), "known error code should save");
+        expect(
+            db.text("SELECT last_error_code FROM sync_pending ORDER BY uid DESC LIMIT 1") == name,
             "persisted error names must be readable strings rather than enum ordinals");
     }
     db.execute(R"sql(
@@ -534,9 +544,30 @@ void test_write_methods_preserve_full_keys_and_read_only_data() {
         "read-only write attempts must preserve saved mail");
 }
 
+void test_backoff_limits() {
+    TempDirectory directory;
+    const auto path = directory.path() / "backoff.sqlite3";
+    seed(path);
+    Database db(path);
+    auto store = SqliteStore::open(path, OpenMode::read_write_create);
+    expect_success(store, "backoff store should open");
+    prepare_jobs(*store, {1});
+    const Error network{ErrorCode::network_error, "timeout", {}, {}, "imap.fetch"};
+    for (auto seconds : {60, 120, 240, 480, 960, 1920, 3600, 3600}) {
+        expect_success(store->fail(fetched().key, network, 100), "save retry deadline");
+        expect(db.integer("SELECT next_retry_at FROM sync_pending") == 100 + seconds,
+            "delay must double up to one hour");
+    }
+    const auto latest = std::numeric_limits<std::int64_t>::max();
+    expect_success(store->fail(fetched().key, network, latest - 1), "handle timestamp boundary");
+    expect(db.integer("SELECT next_retry_at FROM sync_pending") == latest,
+        "deadline must saturate instead of wrapping around");
+}
+
 void run_write_tests() {
+    test_backoff_limits();
     test_complete_preserves_bytes_ids_and_replaces_attachments<SqliteStore>();
-    test_complete_parse_failure_remains_retryable_and_can_recover<SqliteStore>();
+    test_complete_parse_failure_is_local_and_can_recover<SqliteStore>();
     test_complete_rejects_invalid_input_without_changing_saved_data<SqliteStore>();
     test_complete_rolls_back_all_changes_when_attachment_write_fails<SqliteStore>();
     test_remote_identity_scopes_and_stale_results<SqliteStore>();

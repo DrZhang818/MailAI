@@ -1,3 +1,5 @@
+#include "mailai/data_dir_lock.h"
+
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -12,7 +14,6 @@
 #include <thread>
 #include <utility>
 
-#include "mailai/data_dir_lock.h"
 #include "mailai/store.h"
 #include "store_test_support.h"
 
@@ -22,14 +23,16 @@ using namespace store_test;
 using namespace std::chrono_literals;
 
 void expect_error(const Result<DataDirLock>& result, ErrorCode code) {
-    expect(!result && result.error().code == code, "lock acquisition should return the expected error");
+    expect(!result && result.error().code == code,
+        "lock acquisition should return the expected error");
     expect(result.error().stage == "storage.lock" && !result.error().account_id &&
                !result.error().mail_id && !result.error().message.empty(),
         "lock errors should identify the operation without inventing a mail or account");
 }
 
 void close_fd(int& fd) {
-    if (fd >= 0) ::close(std::exchange(fd, -1));
+    if (fd >= 0)
+        ::close(std::exchange(fd, -1));
 }
 
 // 子进程在 fork 后独立获取文件描述符，避免父进程持有锁引用。
@@ -52,10 +55,12 @@ public:
             ::close(status_[0]);
             auto lock = DataDirLock::acquire(directory, 0ms);
             const char ready = lock ? 'R' : 'E';
-            if (::write(status_[1], &ready, 1) != 1 || !lock) ::_exit(2);
+            if (::write(status_[1], &ready, 1) != 1 || !lock)
+                ::_exit(2);
 
             char command{};
-            while (::read(commands_[0], &command, 1) < 0 && errno == EINTR) {}
+            while (::read(commands_[0], &command, 1) < 0 && errno == EINTR) {
+            }
             // 故意跳过 C++ 析构函数，验证进程退出也会释放锁。
             ::_exit(0);
         }
@@ -70,16 +75,21 @@ public:
         }
     }
 
-    ~LockHolder() { cleanup(); }
+    ~LockHolder() {
+        cleanup();
+    }
     LockHolder(const LockHolder&) = delete;
     LockHolder& operator=(const LockHolder&) = delete;
 
     void stop() {
         const char command = 'Q';
-        expect(::write(commands_[1], &command, 1) == 1, "lock holder should receive its exit command");
+        expect(
+            ::write(commands_[1], &command, 1) == 1, "lock holder should receive its exit command");
         int status{};
         pid_t waited;
-        do { waited = ::waitpid(pid_, &status, 0); } while (waited < 0 && errno == EINTR);
+        do {
+            waited = ::waitpid(pid_, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         expect(waited == pid_ && WIFEXITED(status) && WEXITSTATUS(status) == 0,
             "lock holder should exit successfully");
         pid_ = -1;
@@ -91,7 +101,8 @@ private:
     void cleanup() {
         if (pid_ > 0) {
             ::kill(pid_, SIGKILL);
-            while (::waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
+            while (::waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {
+            }
             pid_ = -1;
         }
         close_fd(commands_[0]);
@@ -109,8 +120,14 @@ void test_scope_moves_and_file_preservation() {
     TempDirectory directory;
     const auto lock_path = directory.path() / ".mailai.lock";
     const auto data_path = directory.path() / "existing-data";
-    { std::ofstream output(lock_path); output << "existing lock-file content"; }
-    { std::ofstream output(data_path); output << "preserve existing data"; }
+    {
+        std::ofstream output(lock_path);
+        output << "existing lock-file content";
+    }
+    {
+        std::ofstream output(data_path);
+        output << "preserve existing data";
+    }
     struct stat before{};
     expect(::stat(lock_path.c_str(), &before) == 0, "existing lock file should be readable");
 
@@ -126,9 +143,11 @@ void test_scope_moves_and_file_preservation() {
         "destroying the owner should release the lock");
 
     struct stat after{};
-    expect(::stat(lock_path.c_str(), &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino,
+    expect(::stat(lock_path.c_str(), &after) == 0 && before.st_dev == after.st_dev &&
+               before.st_ino == after.st_ino,
         "release must preserve the same lock file so processes cannot lock separate inodes");
-    expect(read_file(lock_path) == "existing lock-file content" && read_file(data_path) == "preserve existing data",
+    expect(read_file(lock_path) == "existing lock-file content" &&
+               read_file(data_path) == "preserve existing data",
         "acquiring and releasing must not truncate the lock file or alter existing data");
 }
 
@@ -136,7 +155,7 @@ void test_move_assignment_transfers_ownership() {
     TempDirectory first_directory;
     TempDirectory second_directory;
     {
-        auto first  = DataDirLock::acquire(first_directory.path(), 0ms);
+        auto first = DataDirLock::acquire(first_directory.path(), 0ms);
         auto second = DataDirLock::acquire(second_directory.path(), 0ms);
         expect(first && second, "different directories should lock independently");
 
@@ -161,7 +180,8 @@ void test_process_contention_timeout_and_exit_recovery() {
     const auto started = std::chrono::steady_clock::now();
     expect_error(DataDirLock::acquire(directory.path(), 120ms), ErrorCode::busy);
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    expect(elapsed >= 100ms && elapsed < 1500ms, "a bounded wait should expire near its requested timeout");
+    expect(elapsed >= 100ms && elapsed < 1500ms,
+        "a bounded wait should expire near its requested timeout");
 
     holder.stop();
     expect(DataDirLock::acquire(directory.path(), 0ms).has_value(),
@@ -187,7 +207,8 @@ void test_default_wait_is_five_seconds() {
     const auto started = std::chrono::steady_clock::now();
     expect_error(DataDirLock::acquire(directory.path()), ErrorCode::busy);
     const auto elapsed = std::chrono::steady_clock::now() - started;
-    expect(elapsed >= 4900ms && elapsed < 7000ms, "default contention should wait about five seconds");
+    expect(
+        elapsed >= 4900ms && elapsed < 7000ms, "default contention should wait about five seconds");
 }
 
 void test_invalid_arguments_and_filesystem_errors() {
@@ -212,7 +233,8 @@ void test_invalid_arguments_and_filesystem_errors() {
 void test_read_only_database_access_does_not_take_directory_lock() {
     TempDirectory directory;
     const auto path = directory.path() / "cache.sqlite3";
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(), "cache should initialize");
+    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+        "cache should initialize");
     LockHolder holder(directory.path());
 
     auto store = SqliteStore::open(path, OpenMode::read_only);

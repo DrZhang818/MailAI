@@ -258,16 +258,36 @@ Result<Mail> find_cache(const Environment& env, MailId id) {
 }
 
 Result<SyncSummary> sync_cache(
-    const Environment& env, const CredentialStore& credentials, std::size_t history_limit) {
-    auto config = login_detail::resolve_sync_settings(env, credentials);
-    if (!config)
-        return std::unexpected(config.error());
-
-    const auto directory_fd = prepare_cache_directory(config->data_dir);
+    const Environment& env, const CredentialStore& credentials, SyncOptions options) {
+    std::optional<RuntimeConfig> config;
+    std::filesystem::path directory;
+    if (options.mode == SyncMode::reparse) {
+        auto resolved = login_detail::resolve_cache_directory(env);
+        if (!resolved)
+            return std::unexpected(resolved.error());
+        directory = *resolved;
+        std::error_code error;
+        const auto entry = std::filesystem::symlink_status(directory / cache_filename, error);
+        if (error == std::errc::no_such_file_or_directory)
+            return SyncSummary{};
+        if (error)
+            return std::unexpected(
+                filesystem_error(error_message::storage::inspect_cache_failed, error));
+        if (!std::filesystem::is_regular_file(entry))
+            return std::unexpected(
+                cache_permission_error(error_message::storage::unsafe_cache_file));
+    } else {
+        auto settings = login_detail::resolve_sync_settings(env, credentials);
+        if (!settings)
+            return std::unexpected(settings.error());
+        config = std::move(*settings);
+        directory = config->data_dir;
+    }
+    const auto directory_fd = prepare_cache_directory(directory);
     if (!directory_fd)
         return std::unexpected(directory_fd.error());
     const auto path =
-        resolve_checked_cache_path(normalized_directory(config->data_dir), directory_fd->get());
+        resolve_checked_cache_path(normalized_directory(directory), directory_fd->get());
     if (!path)
         return std::unexpected(path.error());
 
@@ -287,7 +307,9 @@ Result<SyncSummary> sync_cache(
     if (!store)
         return std::unexpected(store.error());
 
-    return sync_inbox(*store, *config, history_limit);
+    if (!config)
+        return reparse_inbox(*store);
+    return sync_inbox(*store, *config, options.history_limit, options.mode == SyncMode::retry);
 }
 
 }  // namespace
@@ -305,8 +327,7 @@ MailServices make_runtime_services(Environment env) {
                 return find_mail(demo_mails(), id);
             return find_cache(env, id);
         },
-        [env, credentials](
-            std::size_t history_limit) { return sync_cache(env, credentials, history_limit); },
+        [env, credentials](SyncOptions options) { return sync_cache(env, credentials, options); },
         [env] { return login_detail::login_defaults(env); },
         [env, credentials](const Environment& input, std::string_view password) {
             return login_detail::remember_login(

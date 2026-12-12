@@ -4,6 +4,7 @@ namespace mailai::error_message::common {
 
 inline constexpr char unknown_account[] = "Unknown account";
 inline constexpr char mail_account_missing[] = "Mail account does not exist";
+inline constexpr char invalid_query[] = "Invalid order, limit or offset";
 inline constexpr char invalid_mail_id[] = "Mail ID must be greater than zero";
 inline constexpr char mail_not_found[] = "Mail not found";
 
@@ -11,7 +12,8 @@ inline constexpr char mail_not_found[] = "Mail not found";
 
 namespace mailai::error_message::cli {
 
-inline constexpr char inbox_usage[] = "Usage: inbox [--account <id|all>]";
+inline constexpr char inbox_usage[] =
+    "Usage: inbox [--account <id|all>] [--sort id|time] [--limit N] [--offset N]";
 inline constexpr char account_required[] = "--account requires an account ID or all";
 inline constexpr char show_usage[] = "Usage: show <mail-id>";
 inline constexpr char invalid_id[] =
@@ -19,9 +21,11 @@ inline constexpr char invalid_id[] =
 inline constexpr char demo_command_required[] = "--demo requires inbox, find or show";
 inline constexpr char unknown_command[] = "Unknown command; use --help for usage";
 inline constexpr char demo_sync_forbidden[] = "Synchronization is not available in demo mode";
-inline constexpr char sync_usage[] = "Usage: sync [--history <count> | --all]";
+inline constexpr char sync_usage[] =
+    "Usage: sync [--history <count> | --all | --retry | --reparse]";
 inline constexpr char invalid_history_count[] = "History count must be a positive decimal integer";
-inline constexpr char find_usage[] = "Usage: find <keyword>";
+inline constexpr char find_usage[] =
+    "Usage: find <keyword> [--sort id|time] [--limit N] [--offset N]";
 inline constexpr char invalid_command[] = "Unknown command";
 inline constexpr char execution_failed[] = "Application execution failed";
 
@@ -123,6 +127,8 @@ inline constexpr char unexpected_result_row[] = "Unexpected additional SQL resul
 inline constexpr char batch_parameter_count_mismatch[] =
     "Batch row does not match SQL parameter count";
 inline constexpr char unexpected_column_count[] = "Unexpected SQL result column count";
+inline constexpr char backup_failed[] = "Cannot safely create or verify the database backup";
+inline constexpr char source_changed[] = "Database changed during backup, retry the operation";
 inline constexpr char missing_schema_object[] = "Missing schema object: ";
 inline constexpr char unexpected_schema_object[] = "Unexpected schema object: ";
 inline constexpr char schema_mismatch[] = "Schema definition mismatch: ";
@@ -186,6 +192,8 @@ inline constexpr char invalid_uid_validity[] = "Invalid IMAP UIDVALIDITY respons
 inline constexpr char conflicting_uid_validity[] = "Conflicting IMAP UIDVALIDITY responses";
 inline constexpr char invalid_search_uid[] = "Invalid UID in IMAP SEARCH response";
 inline constexpr char missing_uid_validity[] = "Missing IMAP UIDVALIDITY response";
+inline constexpr char invalid_discovery[] = "Invalid IMAP discovery settings";
+inline constexpr char missing_exists[] = "Missing or invalid IMAP EXISTS count";
 inline constexpr char missing_search[] = "Missing IMAP SEARCH response";
 inline constexpr char snapshot_options_failed[] = "Cannot configure IMAP snapshot request";
 inline constexpr char snapshot_request_failed[] = "IMAP snapshot request failed";
@@ -206,6 +214,11 @@ namespace mailai::error_message::sync {
 
 inline constexpr char source_stage[] = "sync.source";
 inline constexpr char fetch_stage[] = "sync.fetch";
+inline constexpr char auth_paused[] =
+    "Sync paused after authentication failure. Fix credentials and run sync --retry";
+inline constexpr char manual_retry[] =
+    "Download paused. Run sync --retry to retry with the same size limit";
+inline constexpr char local_retry[] = "Raw message saved. Run sync --reparse to retry offline";
 inline constexpr char invalid_mail_source[] = "Missing synchronization mail source";
 inline constexpr char unexpected_remote_key[] =
     "Fetched mail does not match the pending remote key";

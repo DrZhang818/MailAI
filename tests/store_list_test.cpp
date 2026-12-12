@@ -122,6 +122,12 @@ void test_all_fields_order_and_filter() {
     for (auto mode : modes) {
         auto store = SqliteStore::open(path, mode);
         expect(store.has_value(), "populated database should reopen");
+        auto page = store->list(InboxQuery{std::nullopt, std::nullopt, InboxOrder::id, 2, 1});
+        expect(page && page->size() == 2 && (*page)[0].id == 42 && (*page)[1].id == 43,
+            "sort by ID before slicing");
+        auto search = store->list(InboxQuery{AccountId{"school"}, "通知", InboxOrder::time, 1, 1});
+        expect(search && search->size() == 1 && search->front().id == 44,
+            "account and keyword filtering precede time pagination");
         const auto all = store->list(InboxQuery{});
         expect(all.has_value() && all->size() == expected.size(), "all mail should be returned");
         for (std::size_t i = 0; i < expected.size(); ++i) expect_item((*all)[i], expected[i]);
@@ -187,7 +193,7 @@ void test_queries_preserve_data_and_see_account_renames() {
     expect(store->list(InboxQuery{}).has_value(), "read-only listing should work");
     expect(db.catalog() == catalog && db.rows("SELECT * FROM accounts ORDER BY id") == accounts &&
                db.rows("SELECT * FROM messages ORDER BY id") == messages &&
-               db.integer("PRAGMA user_version") == 1,
+               db.integer("PRAGMA user_version") == 2,
         "listing must preserve schema, version and records");
     db.execute("UPDATE accounts SET display_name='新的显示名称' WHERE id='school'");
     const auto renamed = store->list(InboxQuery{AccountId{"school"}});

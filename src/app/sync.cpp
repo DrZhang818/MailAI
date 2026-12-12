@@ -20,7 +20,12 @@ namespace {
 namespace errors = error_message::sync;
 
 constexpr std::string_view inbox_folder = "INBOX";
-constexpr std::size_t initial_limit = 20;
+
+std::int64_t unix_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 void add_failure(SyncSummary& summary, const RemoteKey& key, Error error) {
     error.account_id = key.account_id;
@@ -28,8 +33,12 @@ void add_failure(SyncSummary& summary, const RemoteKey& key, Error error) {
     ++summary.failed;
 }
 
-Status record_failure(SqliteStore& store, const RemoteKey& key, Error error, SyncSummary& summary) {
-    auto recorded = store.fail(key, error);
+Status record_failure(SqliteStore& store,
+    const RemoteKey& key,
+    Error error,
+    SyncSummary& summary,
+    std::int64_t attempted_at) {
+    auto recorded = store.fail(key, error, attempted_at);
     if (!recorded)
         return recorded;
     add_failure(summary, key, std::move(error));
@@ -40,10 +49,17 @@ Status process_mail(SqliteStore& store,
     const RuntimeConfig& config,
     const sync_detail::MailSource& source,
     const RemoteKey& key,
-    SyncSummary& summary) {
+    SyncSummary& summary,
+    std::int64_t attempted_at) {
     auto downloaded = source.fetch(config, key);
-    if (!downloaded)
-        return record_failure(store, key, std::move(downloaded.error()), summary);
+    const auto failed_at = [&] { return source.now ? source.now() : attempted_at; };
+    if (!downloaded) {
+        // 认证和配置属于整个账号，不能对队列中每一封邮件重复尝试。
+        const auto code = downloaded.error().code;
+        if (code == ErrorCode::auth_error || code == ErrorCode::config_error)
+            return std::unexpected(downloaded.error());
+        return record_failure(store, key, std::move(downloaded.error()), summary, failed_at());
+    }
 
     const auto& remote = downloaded->key;
     if (remote.account_id != key.account_id || remote.folder != key.folder ||
@@ -55,13 +71,14 @@ Status process_mail(SqliteStore& store,
                 key.account_id,
                 std::nullopt,
                 errors::fetch_stage},
-            summary);
+            summary,
+            failed_at());
     }
 
     auto parsed = parse_message(downloaded->raw);
     auto saved = store.complete(*downloaded, parsed);
     if (!saved)
-        return record_failure(store, key, std::move(saved.error()), summary);
+        return record_failure(store, key, std::move(saved.error()), summary, failed_at());
 
     if (parsed) {
         ++summary.success;
@@ -76,41 +93,42 @@ Status process_mail(SqliteStore& store,
 Result<SyncSummary> run_sync_round(SqliteStore& store,
     const RuntimeConfig& config,
     const sync_detail::MailSource& source,
-    std::size_t history_limit) {
+    std::size_t history_limit,
+    std::int64_t attempted_at,
+    bool retry) {
     const auto& account_id = config.account.id;
     auto previous = store.state(account_id, inbox_folder);
     if (!previous)
         return std::unexpected(previous.error());
 
-    auto snapshot = source.read_snapshot(config);
+    DiscoveryRequest request{.previous = *previous, .history_limit = history_limit};
+    if (previous->uid_validity && history_limit > 0 && history_limit < UINT32_MAX) {
+        auto known = store.known_count(account_id, inbox_folder, *previous->uid_validity);
+        if (!known)
+            return std::unexpected(known.error());
+        request.known_count = *known;
+    }
+    auto snapshot = source.read_snapshot(config, request);
     if (!snapshot)
         return std::unexpected(snapshot.error());
 
     SyncSummary summary;
     summary.reindexed = previous->uid_validity && *previous->uid_validity != snapshot->uid_validity;
-    std::size_t previous_pending = 0;
-    if (previous->uid_validity && !summary.reindexed) {
-        const auto retries = store.pending(account_id, inbox_folder);
-        if (!retries)
-            return std::unexpected(retries.error());
-        previous_pending = retries->size();
-    }
-
     auto scheduled =
-        store.schedule(account_id, inbox_folder, *snapshot, initial_limit, history_limit);
+        store.schedule(account_id, inbox_folder, *snapshot, request.initial_limit, history_limit);
     if (!scheduled)
         return std::unexpected(scheduled.error());
 
-    auto jobs = store.pending(account_id, inbox_folder);
+    auto jobs = store.due_downloads(
+        account_id, inbox_folder, source.now ? source.now() : attempted_at, retry);
     if (!jobs)
         return std::unexpected(jobs.error());
 
-    // 同一 UIDVALIDITY 下原有待办保持不变，新增数量同时包含增量任务和历史补收任务。
-    summary.discovered = jobs->size() - previous_pending;
+    summary.discovered = *scheduled;
 
     // 此时发现进度和待办已经提交，网络请求期间不持有写事务。
     for (const auto& key : *jobs) {
-        auto processed = process_mail(store, config, source, key, summary);
+        auto processed = process_mail(store, config, source, key, summary, attempted_at);
         if (!processed)
             return std::unexpected(processed.error());
     }
@@ -125,7 +143,8 @@ Result<SyncSummary> sync_inbox(SqliteStore& store,
     const RuntimeConfig& config,
     const MailSource& source,
     std::int64_t attempted_at,
-    std::size_t history_limit) {
+    std::size_t history_limit,
+    bool retry) {
     if (!source.read_snapshot || !source.fetch) {
         return std::unexpected(Error{
             ErrorCode::invalid_argument,
@@ -140,7 +159,18 @@ Result<SyncSummary> sync_inbox(SqliteStore& store,
     if (!account)
         return std::unexpected(account.error());
 
-    auto outcome = run_sync_round(store, config, source, history_limit);
+    auto paused = store.auth_paused(config.account.id, inbox_folder);
+    if (!paused)
+        return std::unexpected(paused.error());
+    if (*paused && !retry)
+        return std::unexpected(Error{
+            ErrorCode::auth_error,
+            errors::auth_paused,
+            config.account.id,
+            std::nullopt,
+            errors::source_stage
+        });
+    auto outcome = run_sync_round(store, config, source, history_limit, attempted_at, retry);
     auto recorded = store.record_outcome(config.account.id, inbox_folder, outcome, attempted_at);
     if (!recorded)
         return std::unexpected(recorded.error());
@@ -150,16 +180,48 @@ Result<SyncSummary> sync_inbox(SqliteStore& store,
 }  // namespace sync_detail
 
 Result<SyncSummary> sync_inbox(
-    SqliteStore& store, const RuntimeConfig& config, std::size_t history_limit) {
-    const auto attempted_at = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch())
-                                  .count();
+    SqliteStore& store, const RuntimeConfig& config, std::size_t history_limit, bool retry) {
+    const auto attempted_at = unix_seconds();
     ImapSession session{config};
     const sync_detail::MailSource source{
-        [&session](const RuntimeConfig&) { return session.read_mailbox_snapshot(); },
-        [&session](const RuntimeConfig&, const RemoteKey& key) { return session.fetch_mail(key); }
+        [&session](const RuntimeConfig&, const DiscoveryRequest& request) {
+            return session.read_mailbox_snapshot(request);
+        },
+        [&session](const RuntimeConfig&, const RemoteKey& key) { return session.fetch_mail(key); },
+        unix_seconds
     };
-    return sync_detail::sync_inbox(store, config, source, attempted_at, history_limit);
+    return sync_detail::sync_inbox(store, config, source, attempted_at, history_limit, retry);
+}
+
+Result<SyncSummary> reparse_inbox(SqliteStore& store) {
+    auto ids = store.failed_parses();
+    if (!ids)
+        return std::unexpected(ids.error());
+    SyncSummary summary;
+    for (const auto id : *ids) {
+        auto mail = store.find(id);
+        if (!mail)
+            return std::unexpected(mail.error());
+        auto raw = store.read_raw(id);
+        if (!raw)
+            return std::unexpected(raw.error());
+        FetchedMail cached{
+            {mail->account_id, mail->folder, mail->uid_validity, mail->uid},
+            mail->received_at_utc,
+            std::move(*raw)
+        };
+        auto parsed = parse_message(cached.raw);
+        auto saved = store.complete(cached, parsed);
+        if (!saved)
+            return std::unexpected(saved.error());
+        if (parsed) {
+            ++summary.success;
+        } else {
+            parsed.error().mail_id = id;
+            add_failure(summary, cached.key, std::move(parsed.error()));
+        }
+    }
+    return summary;
 }
 
 }  // namespace mailai

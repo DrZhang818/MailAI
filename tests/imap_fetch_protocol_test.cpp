@@ -121,7 +121,7 @@ void test_invalid_responses() {
     select_inbox(oversized);
     expect(!oversized.append_header("* 1 FETCH (UID 101 BODY[] {20971521}\r\n"),
         "Reject oversized literal");
-    expect_error(oversized.finish(), ErrorCode::protocol_error);
+    expect_error(oversized.finish(), ErrorCode::message_too_large);
     expect(oversized.finish().error().message == mailai::error_message::imap::fetch_too_large,
         "Size error should preserve its diagnostic");
 }

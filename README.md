@@ -29,13 +29,14 @@ failures and synchronization outcomes, and handle UIDVALIDITY changes. These
 functions are coordinated by the `sync_inbox` service, which reads the INBOX
 snapshot, schedules the newest 20 messages on the first synchronization or
 after a UIDVALIDITY change, and processes new and pending messages in UID order.
-Successful messages are not downloaded again; failures can be retried and
-unfinished work survives a restart. The IMAP client uses read-only fetching.
+Successful messages stay cached. Pending jobs and their retry deadlines
+survive a restart. The IMAP client uses read-only fetching.
 Explicit history backfill can schedule a limited number of older uncached
 messages or all remaining messages in the current INBOX.
 A move-only data-directory write lock protects synchronization, with bounded
-waits and automatic release. Initial real-mailbox receipt has been verified;
-final live acceptance, AI features, and replies are still planned.
+waits and automatic release. The [Phase 2 record](docs/superpowers/plans/phase-02-mail-sync/progress.md)
+documents real-mailbox acceptance, including stable IDs, offline reads, and
+unread status. AI analysis and replies are planned for later phases.
 
 ## Build from source
 
@@ -80,7 +81,13 @@ The VS Code workspace disables automatic formatting on save, paste, and typing.
 Manual C++ formatting uses `clang-format 23+` and the root `.clang-format`;
 it may change hand-formatted code.
 
-### Linux (Ubuntu 24.04)
+### Linux (Ubuntu 26.04)
+
+Use [Ubuntu 26.04's libcurl development package](https://packages.ubuntu.com/resolute/libcurl4-openssl-dev)
+for the commands below. Ubuntu 24.04's stock 8.5.x package falls below the
+required 8.17.0. If you already have a newer libcurl in a separate prefix,
+put its `lib/pkgconfig` directory first in `PKG_CONFIG_PATH` and pass
+`-DCMAKE_PREFIX_PATH=/path/to/that/prefix` to CMake in a clean build directory.
 
 Install the compiler, build tools, and development libraries. Enable the
 Ubuntu `universe` repository if `libgmime-3.0-dev` is not available.
@@ -98,8 +105,7 @@ cmake -S . -B build/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/debug
 ```
 
-An earlier version of the project was built and tested on WSL Ubuntu, but the
-Ubuntu 24.04 instructions above have not yet been tested with the current code.
+Check the libcurl version and library path printed by CMake before building.
 Other distributions need equivalent packages that meet the minimum versions.
 See [dependency notes](docs/dependencies.md) for
 previously tested versions and platform details.
@@ -110,6 +116,9 @@ previously tested versions and platform details.
 ./build/debug/mail_assistant --help
 ./build/debug/mail_assistant inbox
 ./build/debug/mail_assistant inbox --account school
+./build/debug/mail_assistant inbox --sort time --limit 20
+./build/debug/mail_assistant inbox --sort id --limit 20 --offset 20
+./build/debug/mail_assistant find "实习" --limit 50
 ./build/debug/mail_assistant --demo inbox
 ./build/debug/mail_assistant --demo show 43
 ./build/debug/mail_assistant --demo find "面试"
@@ -118,6 +127,11 @@ previously tested versions and platform details.
 By default, `inbox`, `find`, and `show` read the local cache without requiring a password
 or a network connection. An absent cache is an empty inbox, not sample data.
 Use an ID displayed by `inbox` with `show`. Demo mode cannot run `sync`.
+
+The CLI defaults to ascending local ID. Use `--sort time` for newest first,
+with ascending IDs for ties. Both list commands apply filters before sorting
+and paging. `--offset` skips rows, starting at zero. Without `--limit`, all
+remaining rows are returned. The demo and SQLite use the same ordering.
 
 The inbox is rendered as a column-aligned terminal table, including Chinese
 text. Long subjects wrap across lines without being truncated; sender
@@ -209,13 +223,33 @@ After configuring your own mailbox, use:
 ./build/debug/mail_assistant find "课程"
 ```
 
-Ordinary `sync` initially downloads the newest 20 messages, then processes
-new messages and retries unfinished work. Use `--history N` to also backfill
-up to N more recent uncached older messages, or `--all` to backfill the
-entire current INBOX. Already cached messages and pending jobs do not consume
-the history quota. These explicit options may download large amounts of mail.
-`find` performs literal substring matching across cached sender, subject,
-and body (ASCII letters are case-insensitive); it does not search the server.
+Ordinary `sync` selects the newest 20 messages after first login or an
+INBOX identity change. Subsequent calls search above the saved UID and
+process due jobs even if the search returns no new messages.
+`--history N` adds at most N uncached older messages and `--all` adds all
+remaining mail. Existing messages and pending jobs do not count against
+the backfill quota.
+
+The first search asks for the highest UID and checks the server's UIDVALIDITY.
+When the mailbox has not changed, ordinary sync needs no second search.
+New mail is requested by UID range. Initial sync and backfill use message
+sequence numbers only to select a window, then persist the returned UIDs.
+A limited backfill expands the window by the number of local records and
+pending jobs to skip duplicates. This can still cover the entire mailbox
+if most messages are already cached.
+
+| Condition | Recovery |
+| --- | --- |
+| Temporary network or service failure | After two in-request retries, a failed download becomes eligible after 60 seconds. The delay doubles up to one hour. A later sync processes due jobs. |
+| Message over 20 MiB | Ordinary sync skips it. `sync --retry` retries paused downloads and bypasses delays once. The size limit still applies. |
+| Authentication failure | The account pauses. Correct the credentials, then use `sync --retry` to resume. |
+| MIME parsing failure | `sync --reparse` uses locally saved originals in the current INBOX without credentials or IMAP. It preserves local IDs and does not advance online sync timestamps. |
+| Message deleted remotely | No further download, even on manual retry. |
+
+`find` matches literal substrings of the cached sender, subject, and body.
+ASCII letters are case-insensitive. Search terms without ASCII letters
+avoid lowercasing the text. Matching still scans candidate rows, so a
+large body search can take longer than a list query.
 
 `inbox --account all` is equivalent to `inbox`. The `show` argument is the
 message ID, not a row number. It must be a positive decimal integer in the
@@ -295,10 +329,16 @@ not echoed and invalid authentication does not save credentials.
 The `login_profile`, `login_service`, and `credential_store` tests verify
 private profile persistence, credential rollback, retained cache selection,
 account isolation and Keychain API behavior with simulated system calls.
-On macOS with Homebrew libcurl 8.23.0, Debug and Release each passed all
-24 tests. libcurl 8.17.0 is required for custom FETCH
-literal handling; older versions are not supported.
-This version has not been tested on Linux.
+The `migration` test uses a frozen v1 schema, committed WAL records, and
+fault injection to check backup and rollback. The `offline_reparse` test
+runs the CLI without credentials. The `discovery` test checks search ranges
+and mailbox identity changes. The CLI fixture also counts the UIDs returned
+by a synthetic 100,000-message inbox and checks that paused jobs stay paused.
+
+The [CI workflow](.github/workflows/ci.yml) builds Debug, Release and
+ASan+UBSan on macOS and Linux for pushes and pull requests. It also checks
+formatting with clang-format 23 or later. Tests use local fixtures. The live
+probe is only exercised against the synthetic loopback server.
 
 ## Source layout
 
@@ -341,16 +381,25 @@ the discovery cursor, and new jobs. Shared sync-state reads use the calling
 operation's error context.
 
 `SqliteStore` is used by the runtime services for local cache queries and
-synchronization. Its schema validation accepts the project's known version 1
-DDL, including the account-table formatting shipped in commit `d0c9410`.
-Both layouts open with their existing schema and data. Other SQL formatting
-may be rejected. See the
+synchronization. Read-only queries accept validated v1 and v2 caches,
+including the account-table layout from `d0c9410`. A write command upgrades
+v1 to v2, adding retry counters, deadlines and authentication pause state.
+Before upgrading, SQLite's online backup API snapshots committed data,
+including WAL entries, into a private file beside the cache. Keep enough
+free space for a copy of the database. A verified `cache.sqlite3.v1.bak`
+is retained on failure and retries use a fresh numbered name. Backups contain
+private mail and need the same protection as the active cache.
+
+Failed schema changes roll back. Unknown versions and unexpected schema
+objects are rejected. New empty databases start at v2. See the
 [SQLite lifecycle design](docs/superpowers/specs/mail-ai-assistant-sqlite-lifecycle-design.md)
-for the compatibility contract.
+for upgrade rules and the legacy layout.
 
 ## Project documentation
 
 - [Project design](docs/superpowers/specs/mail-ai-assistant-design.md)
+- [Synchronization reliability plan](docs/superpowers/plans/phase-02-reliability/plan.md)
+  and [progress](docs/superpowers/plans/phase-02-reliability/progress.md)
 - [Foundation plan](docs/superpowers/plans/phase-01-foundation/plan.md) and
   [progress](docs/superpowers/plans/phase-01-foundation/progress.md)
 - [Mail synchronization plan](docs/superpowers/plans/phase-02-mail-sync/plan.md)

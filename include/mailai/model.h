@@ -65,6 +65,7 @@ enum class ErrorCode {
     auth_error,
     network_error,
     protocol_error,
+    message_too_large,
     remote_gone,
     parse_error,
     storage_error,
@@ -87,6 +88,8 @@ constexpr std::string_view error_code_name(ErrorCode code) {
             return "network_error";
         case ErrorCode::protocol_error:
             return "protocol_error";
+        case ErrorCode::message_too_large:
+            return "message_too_large";
         case ErrorCode::remote_gone:
             return "remote_gone";
         case ErrorCode::parse_error:

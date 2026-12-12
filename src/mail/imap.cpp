@@ -383,7 +383,7 @@ ImapSession::~ImapSession() = default;
 ImapSession::ImapSession(ImapSession&& other) noexcept = default;
 ImapSession& ImapSession::operator=(ImapSession&& other) noexcept = default;
 
-Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
+Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot(const DiscoveryRequest& request) {
     if (!state_) {
         return std::unexpected(Error{
             .code = ErrorCode::invalid_argument,
@@ -394,7 +394,7 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
         });
     }
 
-    auto read_once = [&]() -> Result<MailboxSnapshot> {
+    auto search = [&](const std::string& command) -> Result<MailboxSnapshot> {
         auto fail = [&](ErrorCode code, const char* message, CURLcode status) {
             return std::unexpected(Error{
                 .code = code,
@@ -405,8 +405,7 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
             });
         };
 
-        // 每次快照都从干净的句柄开始，确保拿到最新的 SELECT [UIDVALIDITY] 响应。
-        state_->reset();
+        const auto inherited = state_->selected_uid_validity;
         std::string response;
         auto handle = state_->ensure_handle("/INBOX");
         if (!handle) {
@@ -417,7 +416,7 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
         CURLcode status = CURLE_OK;
         {
             CallbackReset guard{*handle};
-            if (set_option(CURLOPT_CUSTOMREQUEST, "UID SEARCH ALL") &&
+            if (set_option(CURLOPT_CUSTOMREQUEST, command.c_str()) &&
                 set_option(CURLOPT_HEADERFUNCTION, &append_response) &&
                 set_option(CURLOPT_HEADERDATA, &response) &&
                 set_option(CURLOPT_WRITEFUNCTION, &discard_response)) {
@@ -437,7 +436,13 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
             return fail(classify_transfer_error(status), errors::snapshot_request_failed, status);
         }
 
-        auto snapshot = imap_detail::parse_mailbox_snapshot(response, state_->config.account.id);
+        long connections = 0;
+        const bool reused =
+            inherited != 0 &&
+            curl_easy_getinfo(*handle, CURLINFO_NUM_CONNECTS, &connections) == CURLE_OK &&
+            connections == 0;
+        auto snapshot = imap_detail::parse_mailbox_snapshot(
+            response, state_->config.account.id, reused ? inherited : 0);
         if (!snapshot) {
             state_->reset();
             return snapshot;
@@ -446,7 +451,13 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot() {
         return snapshot;
     };
 
-    return retry_imap(read_once);
+    return retry_imap([&]() {
+        state_->reset();
+        auto result = imap_detail::discover_uids(request, state_->config.account.id, search);
+        if (!result)
+            state_->reset();
+        return result;
+    });
 }
 
 Result<FetchedMail> ImapSession::fetch_mail(const RemoteKey& key) {

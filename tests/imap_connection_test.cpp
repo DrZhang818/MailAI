@@ -135,6 +135,8 @@ void expect_fetch(const mailai::RuntimeConfig& config, std::string_view scenario
     } else if (scenario == "timeout" || scenario == "network-error") {
         expected = mailai::ErrorCode::network_error;
     }
+    if (scenario == "over-limit")
+        expected = mailai::ErrorCode::message_too_large;
     expect(!result && result.error().code == expected, "unexpected UID FETCH error type");
     if (scenario == "over-limit") {
         expect(result.error().message == mailai::error_message::imap::fetch_too_large,
