@@ -305,8 +305,8 @@ def test_login_terminal(executable, directory):
                     os.write(fd, b"\n")
                 if command_args == ["login"]:
                     expect_prompt("连接配置：")
-                expect_prompt("IMAP 客户端密码或授权码")
-                # 等待读取密码的终端关闭回显后再模拟用户输入。
+                # macOS 的 tcsetattr 会等待提示输出被读完，包括末尾的冒号和空格。
+                expect_prompt("IMAP 客户端密码或授权码: ")
                 while termios.tcgetattr(fd)[3] & termios.ECHO:
                     assert time.monotonic() < deadline, "password echo was not disabled"
                     time.sleep(0.01)
