@@ -16,7 +16,6 @@ jobs:
         config: [Debug, Release, Sanitizers]
     env:
       NO_PROXY: localhost,127.0.0.1
-      no_proxy: localhost,127.0.0.1
       PYTHONDONTWRITEBYTECODE: "1"
       ASAN_OPTIONS: halt_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
