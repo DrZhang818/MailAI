@@ -12,6 +12,7 @@
 #include "mailai/imap.h"
 #include "mailai/mime.h"
 #include "mailai/store.h"
+#include "sync_policy.h"
 #include "sync_source.h"
 
 namespace mailai {
@@ -29,6 +30,7 @@ std::int64_t unix_seconds() {
 
 void add_failure(SyncSummary& summary, const RemoteKey& key, Error error) {
     error.account_id = key.account_id;
+    error.recovery = sync_policy::classify(error.code).recovery;
     summary.failures.push_back({key, std::move(error)});
     ++summary.failed;
 }
@@ -45,6 +47,22 @@ Status record_failure(SqliteStore& store,
     return {};
 }
 
+Status parse_and_save(SqliteStore& store, const FetchedMail& mail, SyncSummary& summary) {
+    auto parsed = parse_message(mail.raw);
+    auto saved = store.complete(mail, parsed);
+    if (!saved)
+        return std::unexpected(saved.error());
+
+    if (parsed) {
+        ++summary.success;
+    } else {
+        // complete 已经在同一事务中保存原文、解析错误和待办状态。
+        parsed.error().mail_id = *saved;
+        add_failure(summary, mail.key, std::move(parsed.error()));
+    }
+    return {};
+}
+
 Status process_mail(SqliteStore& store,
     const RuntimeConfig& config,
     const sync_detail::MailSource& source,
@@ -55,15 +73,12 @@ Status process_mail(SqliteStore& store,
     const auto failed_at = [&] { return source.now ? source.now() : attempted_at; };
     if (!downloaded) {
         // 认证和配置属于整个账号，不能对队列中每一封邮件重复尝试。
-        const auto code = downloaded.error().code;
-        if (code == ErrorCode::auth_error || code == ErrorCode::config_error)
+        if (sync_policy::stops_round(downloaded.error().code))
             return std::unexpected(downloaded.error());
         return record_failure(store, key, std::move(downloaded.error()), summary, failed_at());
     }
 
-    const auto& remote = downloaded->key;
-    if (remote.account_id != key.account_id || remote.folder != key.folder ||
-        remote.uid_validity != key.uid_validity || remote.uid != key.uid) {
+    if (downloaded->key != key) {
         return record_failure(store,
             key,
             {ErrorCode::protocol_error,
@@ -75,18 +90,9 @@ Status process_mail(SqliteStore& store,
             failed_at());
     }
 
-    auto parsed = parse_message(downloaded->raw);
-    auto saved = store.complete(*downloaded, parsed);
+    auto saved = parse_and_save(store, *downloaded, summary);
     if (!saved)
         return record_failure(store, key, std::move(saved.error()), summary, failed_at());
-
-    if (parsed) {
-        ++summary.success;
-    } else {
-        // complete 已经在同一事务中保存原文、解析错误和待办状态。
-        parsed.error().mail_id = *saved;
-        add_failure(summary, key, std::move(parsed.error()));
-    }
     return {};
 }
 
@@ -165,15 +171,18 @@ Result<SyncSummary> sync_inbox(SqliteStore& store,
     if (*paused && !retry)
         return std::unexpected(Error{
             ErrorCode::auth_error,
-            errors::auth_paused,
+            errors::auth_required,
             config.account.id,
             std::nullopt,
-            errors::source_stage
+            errors::source_stage,
+            RecoveryAction::resume_sync
         });
     auto outcome = run_sync_round(store, config, source, history_limit, attempted_at, retry);
     auto recorded = store.record_outcome(config.account.id, inbox_folder, outcome, attempted_at);
     if (!recorded)
         return std::unexpected(recorded.error());
+    if (!outcome && sync_policy::pauses_account(outcome.error().code))
+        outcome.error().recovery = RecoveryAction::resume_sync;
     return outcome;
 }
 
@@ -210,16 +219,8 @@ Result<SyncSummary> reparse_inbox(SqliteStore& store) {
             mail->received_at_utc,
             std::move(*raw)
         };
-        auto parsed = parse_message(cached.raw);
-        auto saved = store.complete(cached, parsed);
-        if (!saved)
+        if (auto saved = parse_and_save(store, cached, summary); !saved)
             return std::unexpected(saved.error());
-        if (parsed) {
-            ++summary.success;
-        } else {
-            parsed.error().mail_id = id;
-            add_failure(summary, cached.key, std::move(parsed.error()));
-        }
     }
     return summary;
 }

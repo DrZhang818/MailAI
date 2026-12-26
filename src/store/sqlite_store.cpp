@@ -34,8 +34,9 @@ SqliteStore& SqliteStore::operator=(SqliteStore&& other) noexcept {
 }
 
 Result<SqliteStore> SqliteStore::open(const std::filesystem::path& path, OpenMode mode) {
-    int flags = mode == OpenMode::read_write_create ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-                                                    : SQLITE_OPEN_READONLY;
+    int flags = mode == OpenMode::read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
+    if (mode == OpenMode::read_write_create)
+        flags |= SQLITE_OPEN_CREATE;
     auto database_path = path;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
@@ -61,7 +62,7 @@ Result<SqliteStore> SqliteStore::open(const std::filesystem::path& path, OpenMod
     if (!schema)
         return std::unexpected(schema.error());
 
-    if (mode == OpenMode::read_write_create) {
+    if (mode != OpenMode::read_only) {
         auto wal = store_detail::configure_wal(db);
         if (!wal)
             return std::unexpected(wal.error());
@@ -77,7 +78,7 @@ Status SqliteStore::ensure_account(const Account& account, const ImapSettings& i
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::required_account_settings);
     }
-    if (imap.tls_mode != TlsMode::implicit && imap.tls_mode != TlsMode::starttls) {
+    if (tls_mode_name(imap.tls_mode).empty()) {
         return context.fail(ErrorCode::invalid_argument, error_message::storage::invalid_tls_mode);
     }
     if (!valid_credential_reference(imap.credential_env)) {
@@ -100,7 +101,7 @@ Status SqliteStore::ensure_account(const Account& account, const ImapSettings& i
           AND accounts.imap_username = excluded.imap_username;
     )sql";
 
-    const std::string_view tls = imap.tls_mode == TlsMode::implicit ? "implicit" : "starttls";
+    const std::string_view tls = tls_mode_name(imap.tls_mode);
     auto saved = context.execute(sql,
         {account.id,
             account.display_name,
@@ -137,8 +138,8 @@ Status SqliteStore::check_account_identity(const Account& account, const ImapSet
 
 Result<std::vector<InboxItem>> SqliteStore::list(const InboxQuery& query) {
     const SqlContext context{db_, "storage.list", query.account_id};
-    if (!query.valid())
-        return context.fail(ErrorCode::invalid_argument, error_message::common::invalid_query);
+    if (auto valid = validate_inbox_query(query); !valid)
+        return context.fail(valid.error());
     auto transaction = context.begin(store_detail::TransactionMode::read);
     if (!transaction)
         return std::unexpected(transaction.error());
@@ -196,9 +197,8 @@ Result<std::vector<InboxItem>> SqliteStore::list(const InboxQuery& query) {
 
 Result<Mail> SqliteStore::find(MailId id) {
     const SqlContext context{db_, "storage.find", {}, id};
-    if (id == 0)
-        return context.fail(
-            ErrorCode::invalid_argument, error_message::common::invalid_mail_id, id);
+    if (auto valid = validate_mail_id(id); !valid)
+        return context.fail(valid.error());
     if (id > static_cast<MailId>(std::numeric_limits<std::int64_t>::max()))
         return context.fail(ErrorCode::mail_not_found, error_message::common::mail_not_found, id);
 
@@ -245,8 +245,8 @@ Result<Mail> SqliteStore::find(MailId id) {
 
 Result<std::string> SqliteStore::read_raw(MailId id) {
     const SqlContext context{db_, "storage.raw", {}, id};
-    if (id == 0)
-        return context.fail(ErrorCode::invalid_argument, error_message::common::invalid_mail_id);
+    if (auto valid = validate_mail_id(id); !valid)
+        return context.fail(valid.error());
     if (id > static_cast<MailId>(std::numeric_limits<std::int64_t>::max()))
         return context.fail(ErrorCode::mail_not_found, error_message::common::mail_not_found);
     auto found = context.query_one("SELECT raw FROM messages WHERE id = ?1",

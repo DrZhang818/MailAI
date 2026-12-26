@@ -15,11 +15,12 @@ struct LoginInput {
 
 LoginInput terminal_login_input();
 
-int execute_login(const MailServices& services,
+int execute_login(const LoginDefaults& login_defaults,
+    const Login& login,
     std::ostream& out,
     std::ostream& err,
     const LoginInput& input,
     bool advanced = false);
-int execute_logout(const MailServices& services, std::ostream& out, std::ostream& err);
+int execute_logout(const Logout& logout, std::ostream& out, std::ostream& err);
 
 }  // namespace mailai::cli

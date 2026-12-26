@@ -28,8 +28,7 @@ bool matches(const Mail& mail, const InboxQuery& query) {
 
 }  // namespace
 
-Result<std::vector<InboxItem>> list_inbox(
-    const std::vector<Account>& accounts, const std::vector<Mail>& mails, const InboxQuery& query) {
+Status validate_inbox_query(const InboxQuery& query) {
     if (!query.valid())
         return std::unexpected(Error{
             ErrorCode::invalid_argument,
@@ -37,6 +36,22 @@ Result<std::vector<InboxItem>> list_inbox(
             query.account_id,
             std::nullopt
         });
+    return {};
+}
+
+Status validate_mail_id(MailId id) {
+    if (id == 0) {
+        return std::unexpected(Error{
+            ErrorCode::invalid_argument, error_message::common::invalid_mail_id, std::nullopt, id
+        });
+    }
+    return {};
+}
+
+Result<std::vector<InboxItem>> list_inbox(
+    const std::vector<Account>& accounts, const std::vector<Mail>& mails, const InboxQuery& query) {
+    if (auto valid = validate_inbox_query(query); !valid)
+        return std::unexpected(valid.error());
     if (query.account_id) {
         const auto account = std::ranges::find(accounts, *query.account_id, &Account::id);
         if (account == accounts.end()) {
@@ -91,11 +106,8 @@ Result<std::vector<InboxItem>> list_inbox(
 }
 
 Result<Mail> find_mail(const std::vector<Mail>& mails, MailId id) {
-    if (id == 0) {
-        return std::unexpected(Error{
-            ErrorCode::invalid_argument, error_message::common::invalid_mail_id, std::nullopt, id
-        });
-    }
+    if (auto valid = validate_mail_id(id); !valid)
+        return std::unexpected(valid.error());
 
     const auto mail = std::ranges::find(mails, id, &Mail::id);
 

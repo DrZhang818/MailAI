@@ -221,11 +221,12 @@ Status migrate_to_two(sqlite3* db, const SqlContext& context) {
     auto created = create_tables(context, version_two_sql);
     if (!created)
         return created;
-    // 只有旧版本的确定超限诊断可以转换，其他协议错误保留原语义。
+    // v1 只能通过当时保存的诊断识别超限。冻结旧文本，避免新版提示变动影响迁移。
+    constexpr std::string_view legacy_size_error = "IMAP message exceeds download size limit";
     auto paused = context.execute(
         "UPDATE sync_pending SET retryable=0,last_error_code='message_too_large' "
         "WHERE retryable=1 AND last_error_code='protocol_error' AND last_error_message=?1",
-        {error_message::imap::fetch_too_large});
+        {legacy_size_error});
     if (!paused)
         return paused;
     auto local =
@@ -240,7 +241,7 @@ Status migrate_to_two(sqlite3* db, const SqlContext& context) {
 
 Status ensure_schema(sqlite3* db, OpenMode mode) {
     const SqlContext context{db, "storage.schema"};
-    const bool writable = mode == OpenMode::read_write_create;
+    const bool writable = mode != OpenMode::read_only;
     std::optional<std::int64_t> backed_up;
     if (writable) {
         auto version = context.query_integer("PRAGMA main.user_version");

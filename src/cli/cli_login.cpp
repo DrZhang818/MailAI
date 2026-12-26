@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "cli_output.h"
+#include "config/mailbox_settings.h"
 #include "mailai/error_message.h"
 
 namespace mailai::cli {
@@ -45,37 +46,25 @@ std::string setting(const Environment& env, const std::string& key) {
     return it == env.end() ? std::string{} : it->second;
 }
 
-bool has_whitespace_or_control(std::string_view value) {
-    return std::ranges::any_of(value, [](unsigned char c) { return c <= 0x20 || c == 0x7f; });
-}
-
-bool valid_email(std::string_view email) {
-    const auto at = email.find('@');
-    return at != std::string_view::npos && at > 0 && at + 1 < email.size() &&
-           email.find('@', at + 1) == std::string_view::npos && !has_whitespace_or_control(email);
-}
-
 struct ProviderPreset {
     std::string_view domain;
     std::string_view host;
-    std::string_view tls;
-    std::string_view port;
     std::string_view credential_label;
 };
 
-constexpr std::array<ProviderPreset, 11> provider_presets{{
-    {"bjtu.edu.cn", "mail.bjtu.edu.cn", "implicit", "993", "客户端专用密码"},
-    {"qq.com", "imap.qq.com", "implicit", "993", "IMAP 授权码（非登录密码）"},
-    {"foxmail.com", "imap.qq.com", "implicit", "993", "IMAP 授权码（非登录密码）"},
-    {"163.com", "imap.163.com", "implicit", "993", "IMAP 授权码（非登录密码）"},
-    {"126.com", "imap.126.com", "implicit", "993", "IMAP 授权码（非登录密码）"},
-    {"yeah.net", "imap.yeah.net", "implicit", "993", "IMAP 授权码（非登录密码）"},
-    {"gmail.com", "imap.gmail.com", "implicit", "993", "应用专用密码"},
-    {"outlook.com", "outlook.office365.com", "implicit", "993", "应用专用密码或账号密码"},
-    {"hotmail.com", "outlook.office365.com", "implicit", "993", "应用专用密码或账号密码"},
-    {"live.com", "outlook.office365.com", "implicit", "993", "应用专用密码或账号密码"},
-    {"icloud.com", "imap.mail.me.com", "implicit", "993", "应用专用密码"},
-}};
+constexpr auto provider_presets = std::to_array<ProviderPreset>({
+    {"bjtu.edu.cn", "mail.bjtu.edu.cn", "客户端专用密码"},
+    {"qq.com", "imap.qq.com", "IMAP 授权码（非登录密码）"},
+    {"foxmail.com", "imap.qq.com", "IMAP 授权码（非登录密码）"},
+    {"163.com", "imap.163.com", "IMAP 授权码（非登录密码）"},
+    {"126.com", "imap.126.com", "IMAP 授权码（非登录密码）"},
+    {"yeah.net", "imap.yeah.net", "IMAP 授权码（非登录密码）"},
+    {"gmail.com", "imap.gmail.com", "应用专用密码"},
+    {"outlook.com", "outlook.office365.com", "应用专用密码或账号密码"},
+    {"hotmail.com", "outlook.office365.com", "应用专用密码或账号密码"},
+    {"live.com", "outlook.office365.com", "应用专用密码或账号密码"},
+    {"icloud.com", "imap.mail.me.com", "应用专用密码"},
+});
 
 std::optional<ProviderPreset> find_provider_preset(std::string_view email) {
     std::string domain{email.substr(email.find('@') + 1)};
@@ -121,7 +110,7 @@ std::optional<Environment> ask_configuration(
     auto& email = config["MAILAI_EMAIL"];
     if (!prompt(err, input, "邮箱地址", "", email))
         return std::nullopt;
-    if (!valid_email(email)) {
+    if (!settings::valid_email(email)) {
         err << error_message::login_cli::invalid_email << '\n';
         return std::nullopt;
     }
@@ -139,8 +128,7 @@ std::optional<Environment> ask_configuration(
     } else {
         host = default_host;
     }
-    if (host.empty() || has_whitespace_or_control(host) ||
-        host.find_first_of("/\\@?#") != std::string::npos) {
+    if (!settings::valid_host(host)) {
         err << error_message::login_cli::invalid_host << '\n';
         return std::nullopt;
     }
@@ -151,18 +139,16 @@ std::optional<Environment> ask_configuration(
 
     const bool same_host = same_account && host == saved_host;
     const auto saved_tls = setting(defaults, "MAILAI_IMAP_TLS");
-    const std::string default_tls = same_host && !saved_tls.empty()
-                                        ? saved_tls
-                                        : (preset ? std::string{preset->tls} : "implicit");
+    const std::string default_tls =
+        same_host && !saved_tls.empty() ? saved_tls : std::string{tls_mode_name(TlsMode::implicit)};
     auto& tls = config["MAILAI_IMAP_TLS"];
 
     const auto saved_port = setting(defaults, "MAILAI_IMAP_PORT");
     auto default_port_for_tls = [&](std::string_view mode) {
         if (same_host && mode == default_tls && !saved_port.empty())
             return saved_port;
-        if (preset && host == preset->host && mode == preset->tls)
-            return std::string{preset->port};
-        return std::string{mode == "implicit" ? "993" : "143"};
+        const auto transport = parse_tls_mode(mode);
+        return transport ? std::to_string(default_imap_port(*transport)) : std::string{};
     };
 
     const auto default_path = resolve_data_dir(defaults);
@@ -175,7 +161,7 @@ std::optional<Environment> ask_configuration(
 
         if (!prompt(err, input, "TLS 模式 (implicit/starttls)", default_tls, tls))
             return std::nullopt;
-        if (tls != "implicit" && tls != "starttls") {
+        if (!parse_tls_mode(tls)) {
             err << error_message::config::invalid_tls << '\n';
             return std::nullopt;
         }
@@ -262,7 +248,8 @@ LoginInput terminal_login_input() {
 #endif
 }
 
-int execute_login(const MailServices& services,
+int execute_login(const LoginDefaults& login_defaults,
+    const Login& login,
     std::ostream& out,
     std::ostream& err,
     const LoginInput& input,
@@ -271,11 +258,11 @@ int execute_login(const MailServices& services,
         err << error_message::login_cli::terminal_required << '\n';
         return 1;
     }
-    if (!services.login_defaults || !services.login) {
+    if (!login_defaults || !login) {
         err << error_message::login_cli::unavailable << '\n';
         return 1;
     }
-    const auto defaults = services.login_defaults();
+    const auto defaults = login_defaults();
     if (!defaults) {
         print_error(err, defaults.error());
         return 1;
@@ -293,7 +280,7 @@ int execute_login(const MailServices& services,
         err << error_message::login_cli::password_missing << '\n';
         return 1;
     }
-    const auto result = services.login(*config, password.value);
+    const auto result = login(*config, password.value);
     if (!result) {
         print_login_error(err, result.error(), password.value);
         return 1;
@@ -302,12 +289,12 @@ int execute_login(const MailServices& services,
     return 0;
 }
 
-int execute_logout(const MailServices& services, std::ostream& out, std::ostream& err) {
-    if (!services.logout) {
+int execute_logout(const Logout& logout, std::ostream& out, std::ostream& err) {
+    if (!logout) {
         err << error_message::login_cli::logout_unavailable << '\n';
         return 1;
     }
-    const auto result = services.logout();
+    const auto result = logout();
     if (!result) {
         print_error(err, result.error());
         return 1;

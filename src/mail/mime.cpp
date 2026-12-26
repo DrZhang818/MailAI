@@ -15,11 +15,11 @@
 
 #include "html_extract.h"
 #include "mailai/error_message.h"
+#include "message_limits.h"
 
 namespace mailai {
 namespace {
 
-constexpr std::size_t max_raw_bytes = 20 * 1024 * 1024;
 constexpr std::size_t max_mime_depth = 32;
 constexpr std::size_t max_mime_parts = 256;
 

@@ -39,8 +39,11 @@ void feed(FetchTransfer& transfer,
     expect(transfer.append_header(complete), "Completion should be buffered");
 }
 
-void expect_mail(const mailai::Result<mailai::FetchedMail>& result) {
-    expect(result.has_value(), "Complete FETCH should be parsed");
+using FetchResult = mailai::Result<std::optional<mailai::FetchedMail>>;
+
+void expect_mail(const FetchResult& response) {
+    expect(response && response->has_value(), "Complete FETCH should be parsed");
+    const auto& result = *response;
     expect(result->raw == raw, "Raw message should preserve every byte");
     expect(result->received_at_utc == 1795226400, "Unexpected UTC timestamp");
     expect(result->key.account_id == key.account_id && result->key.folder == key.folder &&
@@ -48,7 +51,7 @@ void expect_mail(const mailai::Result<mailai::FetchedMail>& result) {
         "Remote identity should be preserved");
 }
 
-void expect_error(const mailai::Result<mailai::FetchedMail>& result, ErrorCode code) {
+void expect_error(const FetchResult& result, ErrorCode code) {
     expect(!result && result.error().code == code, "Unexpected FETCH error code");
     expect(result.error().account_id == key.account_id && result.error().stage == "imap.fetch" &&
                !result.error().mail_id,
@@ -138,7 +141,8 @@ void test_error_precedence() {
     FetchTransfer missing(key);
     select_inbox(missing);
     expect(missing.append_header(complete), "No matching mail");
-    expect_error(missing.finish(), ErrorCode::remote_gone);
+    const auto empty = missing.finish();
+    expect(empty && !*empty, "successful FETCH without a matching UID preserves the session");
     expect_error(missing.finish(transport_error), ErrorCode::network_error);
 
     FetchTransfer fully_received(key);
@@ -155,6 +159,12 @@ void test_error_precedence() {
                partial.append_body(raw.substr(0, 2)),
         "Buffer incomplete literal before transport interruption");
     expect_error(partial.finish(transport_error), ErrorCode::network_error);
+
+    FetchTransfer malformed(key);
+    select_inbox(malformed);
+    feed(malformed, prefix, raw, "invalid tail");
+    expect_error(malformed.finish(transport_error), ErrorCode::network_error);
+    expect_error(malformed.finish(), ErrorCode::protocol_error);
 
     FetchTransfer stale(key);
     expect(!stale.append_header("* OK [UIDVALIDITY 78] valid\r\n"), "Reject stale UIDVALIDITY");
@@ -240,7 +250,8 @@ void test_validity_after_literal() {
                resembles_protocol.append_header("A004 OK [UIDVALIDITY 77] Done\r\n"),
         "Buffer literal overflow before inspecting the protocol tail");
     const auto result = resembles_protocol.finish(std::nullopt, true);
-    expect(result && result->raw == changed && result->key.uid_validity == key.uid_validity,
+    expect(result && *result && (**result).raw == changed &&
+               (**result).key.uid_validity == key.uid_validity,
         "Only the protocol UIDVALIDITY should count, preserving the lookalike as message bytes");
 }
 

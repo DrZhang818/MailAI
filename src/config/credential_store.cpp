@@ -17,8 +17,9 @@ namespace {
 
 namespace errors = error_message::keychain;
 
-std::unexpected<Error> make_error(ErrorCode code, const char* message) {
-    return std::unexpected(Error{code, message, std::nullopt, std::nullopt});
+std::unexpected<Error> make_error(
+    ErrorCode code, const char* message, RecoveryAction recovery = RecoveryAction::none) {
+    return std::unexpected(Error{code, message, std::nullopt, std::nullopt, {}, recovery});
 }
 
 #ifdef __APPLE__
@@ -87,14 +88,16 @@ Result<std::optional<std::string>> read_password(
         return make_error(ErrorCode::auth_error, errors::read_failed);
     }
     if (!data || CFGetTypeID(data.get()) != CFDataGetTypeID()) {
-        return make_error(ErrorCode::auth_error, errors::invalid_saved_password);
+        return make_error(
+            ErrorCode::auth_error, errors::invalid_saved_password, RecoveryAction::login);
     }
 
     const auto password = static_cast<CFDataRef>(data.get());
     const auto length = CFDataGetLength(password);
     const auto bytes = CFDataGetBytePtr(password);
     if (length <= 0 || !bytes) {
-        return make_error(ErrorCode::auth_error, errors::invalid_saved_password);
+        return make_error(
+            ErrorCode::auth_error, errors::invalid_saved_password, RecoveryAction::login);
     }
     return std::optional<std::string>{
         std::in_place, reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(length)

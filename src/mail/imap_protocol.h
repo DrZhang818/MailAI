@@ -38,7 +38,8 @@ public:
     void abort() noexcept;
 
     // 优先报告协议已明确判定的错误。新连接必须在本次响应中提供 UIDVALIDITY。
-    Result<FetchedMail> finish(std::optional<Error> transport_error = std::nullopt,
+    // 命令成功但 UID 不存在时返回空值，此时仍然可以复用所选邮箱。
+    Result<std::optional<FetchedMail>> finish(std::optional<Error> transport_error = std::nullopt,
         bool require_observed_validity = false) const;
 
 private:

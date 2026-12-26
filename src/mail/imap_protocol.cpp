@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "mailai/error_message.h"
+#include "message_limits.h"
 
 namespace mailai::imap_detail {
 namespace errors = error_message::imap;
@@ -90,32 +91,29 @@ const char* update_uid_validity(std::string_view line, std::uint32_t& current) {
     return nullptr;
 }
 
-const char* check_fetch_validity(
+struct FetchIssue {
+    ErrorCode code;
+    const char* message;
+    // 响应不完整时保留传输错误，明确的协议诊断则优先返回。
+    bool definitive{true};
+};
+
+constexpr FetchIssue incomplete{ErrorCode::protocol_error, errors::invalid_fetch_response, false};
+constexpr FetchIssue unavailable{ErrorCode::network_error, errors::service_unavailable};
+
+std::optional<FetchIssue> check_fetch_validity(
     std::string_view ok_text, std::uint32_t expected, std::uint32_t& observed) {
     std::uint32_t reported = 0;
-    if (const auto* message = update_uid_validity(ok_text, reported)) {
-        return message;
-    }
+    if (const auto* message = update_uid_validity(ok_text, reported))
+        return FetchIssue{ErrorCode::protocol_error, message};
     if (reported != 0) {
-        if (reported != expected) {
-            return errors::uid_validity_changed;
-        }
+        if (reported != expected)
+            return FetchIssue{ErrorCode::remote_gone, errors::uid_validity_changed};
         observed = reported;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
-ErrorCode fetch_response_error_code(const char* message) {
-    if (message == errors::uid_validity_changed) {
-        return ErrorCode::remote_gone;
-    }
-    if (message == errors::service_unavailable) {
-        return ErrorCode::network_error;
-    }
-    return ErrorCode::protocol_error;
-}
-
-constexpr std::size_t max_raw_bytes = 20 * 1024 * 1024;
 constexpr std::size_t max_fetch_response_bytes = max_raw_bytes + 256 * 1024;
 
 std::string_view strip_line_end(std::string_view line) {
@@ -233,30 +231,30 @@ FetchListEnd read_fetch_fields(std::string_view text, FetchFields& fields) {
 }
 
 // 从原文结束的位置继续解析 FETCH 属性和协议响应，检查命令结果及邮件标识。
-std::expected<FetchFields, const char*> finish_fetch_fields(std::string_view response,
+std::expected<FetchFields, FetchIssue> finish_fetch_fields(std::string_view response,
     FetchFields fields,
     std::uint32_t expected_validity,
     std::uint32_t& observed_validity) {
     const auto suffix = take_response_line(response);
     if (!suffix || read_fetch_fields(*suffix, fields) != FetchListEnd::closed)
-        return std::unexpected(errors::invalid_fetch_response);
+        return std::unexpected(incomplete);
     while (const auto line = take_response_line(response)) {
         if (is_service_unavailable(*line)) {
-            return std::unexpected(errors::service_unavailable);
+            return std::unexpected(unavailable);
         }
         if (const auto list = fetch_list(*line)) {
             FetchFields extra;
             if (read_fetch_fields(*list, extra) != FetchListEnd::closed)
-                return std::unexpected(errors::invalid_fetch_response);
+                return std::unexpected(incomplete);
         } else {
             auto rest = *line;
             const auto tag = take_word(rest);
             const auto kind = take_word(rest);
             const bool ok = ascii_iequal(kind, "OK");
             if (!tag.empty() && tag != "+" && ok) {
-                if (const auto* message =
+                if (const auto issue =
                         check_fetch_validity(rest, expected_validity, observed_validity)) {
-                    return std::unexpected(message);
+                    return std::unexpected(*issue);
                 }
             }
             if (!tag.empty() && tag != "*" && tag != "+") {
@@ -267,7 +265,7 @@ std::expected<FetchFields, const char*> finish_fetch_fields(std::string_view res
             }
         }
     }
-    return std::unexpected(errors::invalid_fetch_response);
+    return std::unexpected(incomplete);
 }
 
 struct FetchLiteral {
@@ -337,14 +335,14 @@ bool FetchTransfer::append_header(std::string_view data) {
 
     const auto line = strip_line_end(data);
     if (is_service_unavailable(line)) {
-        return fail(errors::service_unavailable, ErrorCode::network_error);
+        return fail(unavailable.message, unavailable.code);
     }
     auto rest = line;
     const auto tag = take_word(rest);
     const auto kind = take_word(rest);
     if (!tag.empty() && tag != "+" && ascii_iequal(kind, "OK")) {
-        if (const auto* message = check_fetch_validity(rest, key.uid_validity, observed_validity)) {
-            return fail(message, fetch_response_error_code(message));
+        if (const auto issue = check_fetch_validity(rest, key.uid_validity, observed_validity)) {
+            return fail(issue->message, issue->code);
         }
         const auto code = take_word(rest);
         if (tag != "*" && !observed_validity &&
@@ -383,7 +381,7 @@ void FetchTransfer::abort() noexcept {
     fail(errors::invalid_fetch_response);
 }
 
-Result<FetchedMail> FetchTransfer::finish(
+Result<std::optional<FetchedMail>> FetchTransfer::finish(
     std::optional<Error> transport_error, bool require_observed_validity) const {
     auto failure = [&](ErrorCode code, const char* message) {
         return std::unexpected(Error{
@@ -401,13 +399,12 @@ Result<FetchedMail> FetchTransfer::finish(
     const auto literal =
         separate_fetch_literal(headers, payload, prefix_offset, literal_offset, literal_size);
     auto validity = observed_validity;
-    std::expected<FetchFields, const char*> fields =
-        std::unexpected(errors::invalid_fetch_response);
+    std::expected<FetchFields, FetchIssue> fields = std::unexpected(incomplete);
     if (literal) {
         fields =
             finish_fetch_fields(literal->response, literal->fields, key.uid_validity, validity);
-        if (!fields && fields.error() != errors::invalid_fetch_response) {
-            return failure(fetch_response_error_code(fields.error()), fields.error());
+        if (!fields && fields.error().definitive) {
+            return failure(fields.error().code, fields.error().message);
         }
     }
     if (transport_error) {
@@ -419,9 +416,9 @@ Result<FetchedMail> FetchTransfer::finish(
         return failure(ErrorCode::protocol_error, errors::missing_uid_validity);
     }
     if (!prefix_offset) {
-        return target_without_body
-                   ? failure(ErrorCode::protocol_error, errors::invalid_fetch_response)
-                   : failure(ErrorCode::remote_gone, errors::remote_mail_gone);
+        if (target_without_body)
+            return failure(ErrorCode::protocol_error, errors::invalid_fetch_response);
+        return std::nullopt;
     }
     if (!fields || fields->uid != key.uid || !fields->date) {
         return failure(ErrorCode::protocol_error, errors::invalid_fetch_response);

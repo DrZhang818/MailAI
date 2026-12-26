@@ -15,6 +15,8 @@ struct RemoteKey {
     std::string folder;
     std::uint32_t uid_validity{};
     std::uint32_t uid{};
+
+    bool operator==(const RemoteKey&) const = default;
 };
 
 struct MailboxSnapshot {
@@ -49,6 +51,11 @@ enum class SyncMode { normal, retry, reparse };
 struct SyncOptions {
     std::size_t history_limit{};
     SyncMode mode{SyncMode::normal};
+
+    constexpr bool valid() const {
+        return mode == SyncMode::normal ||
+               ((mode == SyncMode::retry || mode == SyncMode::reparse) && history_limit == 0);
+    }
 };
 
 struct SyncFailure {

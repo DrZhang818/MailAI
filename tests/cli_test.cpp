@@ -443,6 +443,41 @@ void test_sync_exit_codes() {
     expect_failure(invoke_with({"sync"}, services), 1);
 }
 
+void test_local_auth_failure_does_not_imply_pause() {
+    MailServices services;
+    services.sync = [](SyncOptions) -> Result<SyncSummary> {
+        return std::unexpected(
+            Error{ErrorCode::auth_error, "Local credential unavailable", {}, {}, "login"});
+    };
+    const auto result = invoke_with({"sync"}, services);
+    expect_failure(result, 1);
+    expect(contains(result.err, "auth_error") && !contains(result.err, "sync --retry"),
+        "the CLI cannot infer a persisted pause from an authentication error");
+}
+
+void test_recovery_actions() {
+    MailServices services;
+    for (const auto& [action, hint] :
+        {std::pair{RecoveryAction::login, "mail_assistant login"},
+            std::pair{RecoveryAction::resume_sync, "sync --retry"},
+            std::pair{RecoveryAction::retry_download, "sync --retry"},
+            std::pair{RecoveryAction::reparse, "sync --reparse"}}) {
+        const Error error{ErrorCode::auth_error, "Changed diagnostic", {}, {}, {}, action};
+        services.sync = [&](SyncOptions) -> Result<SyncSummary> {
+            if (action == RecoveryAction::retry_download || action == RecoveryAction::reparse)
+                return SyncSummary{1, 0, 1, false, {{{"school", "INBOX", 77, 1}, error}}};
+            return std::unexpected(error);
+        };
+        const auto result = invoke_with({"sync"}, services);
+        expect(result.code == 1, "round and single-message failures should return 1");
+        expect(contains(result.err, hint) && result.err.find(hint) == result.err.rfind(hint),
+            "render each structured recovery hint exactly once, independently of diagnostic text");
+    }
+    for (const auto& args :
+        std::vector<std::vector<std::string>>{{"inbox"}, {"show", "1"}, {"sync"}})
+        expect_failure(invoke_with(args, {}), 1);
+}
+
 void test_sync_history_options() {
     MailServices services;
     services.sync = [](SyncOptions options) {
@@ -654,6 +689,8 @@ int main() {
         test_cache_and_terminal_display();
         test_narrow_and_styled_table();
         test_sync_exit_codes();
+        test_local_auth_failure_does_not_imply_pause();
+        test_recovery_actions();
         test_sync_history_options();
         test_login_and_logout_arguments();
         test_login_defaults_and_no_secret_output();

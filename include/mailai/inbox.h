@@ -35,6 +35,9 @@ struct InboxItem {
     bool historical{false};
 };
 
+Status validate_inbox_query(const InboxQuery& query);
+Status validate_mail_id(MailId id);
+
 Result<std::vector<InboxItem>> list_inbox(
     const std::vector<Account>& accounts, const std::vector<Mail>& mails, const InboxQuery& query);
 

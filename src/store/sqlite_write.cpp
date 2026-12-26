@@ -9,6 +9,7 @@
 #include "mailai/store.h"
 #include "sqlite_sync.h"
 #include "sqlite_utils.h"
+#include "sync_policy.h"
 
 namespace mailai {
 using store_detail::BlobView;
@@ -16,30 +17,6 @@ using store_detail::SqlContext;
 using store_detail::SqlValue;
 
 namespace {
-enum class RetryPolicy { next_sync, backoff, manual, local, never };
-
-RetryPolicy retry_policy(ErrorCode code) {
-    switch (code) {
-        case ErrorCode::network_error:
-            return RetryPolicy::backoff;
-        case ErrorCode::message_too_large:
-            return RetryPolicy::manual;
-        case ErrorCode::parse_error:
-            return RetryPolicy::local;
-        case ErrorCode::remote_gone:
-            return RetryPolicy::never;
-        default:
-            return RetryPolicy::next_sync;
-    }
-}
-
-std::int64_t retry_time(std::int64_t failed_at, std::uint64_t prior_failures) {
-    // 按连续失败次数退避，首轮 60 秒，上限 1 小时。
-    const auto delay =
-        std::min<std::int64_t>(3600, 60 << std::min<std::uint64_t>(6, prior_failures));
-    return std::min(failed_at, std::numeric_limits<std::int64_t>::max() - delay) + delay;
-}
-
 bool valid_key(const RemoteKey& key) {
     return !key.account_id.empty() && !key.folder.empty() && key.uid_validity != 0 && key.uid != 0;
 }
@@ -173,9 +150,9 @@ Status update_pending_after_parse(
         INSERT INTO sync_pending (
             account_id, folder, uid_validity, uid, retryable,
             last_error_code, last_error_stage, last_error_message, attempt_count
-        ) VALUES (?1, ?2, ?3, ?4, 0, 'parse_error', ?5, ?6, 1)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
         ON CONFLICT(account_id, folder, uid_validity, uid) DO UPDATE SET
-            retryable = 0, next_retry_at = NULL, attempt_count = attempt_count + 1,
+            retryable = excluded.retryable, next_retry_at = NULL, attempt_count = attempt_count + 1,
             last_error_code = excluded.last_error_code,
             last_error_stage = excluded.last_error_stage,
             last_error_message = excluded.last_error_message
@@ -185,6 +162,8 @@ Status update_pending_after_parse(
             remote.folder,
             remote.uid_validity,
             remote.uid,
+            sync_policy::classify(parsed.error().code).automatic(),
+            error_code_name(parsed.error().code),
             parsed.error().stage,
             parsed.error().message});
 }
@@ -242,15 +221,16 @@ Status SqliteStore::fail(const RemoteKey& key, const Error& error, std::int64_t 
 
     struct Previous {
         std::uint64_t attempts{};
-        bool stopped{};
+        bool retryable{};
+        std::string last_error;
     };
     auto previous = context.query_one(
-        "SELECT attempt_count, retryable=0 AND coalesce(last_error_code,'')<>'message_too_large' "
+        "SELECT attempt_count, retryable, coalesce(last_error_code,'') "
         "FROM sync_pending WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND uid=?4",
         {key.account_id, key.folder, key.uid_validity, key.uid},
         [](const store_detail::SqlRow& row) -> Result<Previous> {
             Previous value;
-            if (auto read = row.read(value.attempts, value.stopped); !read)
+            if (auto read = row.read(value.attempts, value.retryable, value.last_error); !read)
                 return std::unexpected(read.error());
             return value;
         });
@@ -260,14 +240,13 @@ Status SqliteStore::fail(const RemoteKey& key, const Error& error, std::int64_t 
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::pending_job_missing);
     // 迟到的下载错误不得重新激活已删除的邮件或覆盖本地重解析任务。
-    if ((**previous).stopped)
+    if (!sync_policy::accepts_download((**previous).retryable, (**previous).last_error))
         return context.commit(*transaction);
 
-    const auto policy = retry_policy(error.code);
-    const bool retryable = policy == RetryPolicy::next_sync || policy == RetryPolicy::backoff;
+    const auto policy = sync_policy::classify(error.code);
     SqlValue next = nullptr;
-    if (policy == RetryPolicy::backoff)
-        next = retry_time(failed_at, (**previous).attempts);
+    if (policy.retry == sync_policy::Retry::backoff)
+        next = sync_policy::retry_time(failed_at, (**previous).attempts);
     constexpr const char* sql = R"sql(
         UPDATE sync_pending SET
             retryable = ?8, attempt_count = attempt_count + 1, next_retry_at = ?9,
@@ -282,7 +261,7 @@ Status SqliteStore::fail(const RemoteKey& key, const Error& error, std::int64_t 
             name,
             error.stage,
             error.message,
-            retryable,
+            policy.automatic(),
             next});
     if (!updated)
         return updated;
@@ -319,7 +298,7 @@ Status SqliteStore::record_outcome(const AccountId& account_id,
             last_success_at = CASE WHEN ?4 THEN excluded.last_success_at ELSE sync_state.last_success_at END
     )sql";
     // 手动恢复若在认证前遇到网络错误，仍需保留原来的暂停状态。
-    const bool denied = !outcome && outcome.error().code == ErrorCode::auth_error;
+    const bool denied = !outcome && sync_policy::pauses_account(outcome.error().code);
     auto updated = context.execute(sql,
         {account_id,
             folder,

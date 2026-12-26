@@ -5,6 +5,7 @@
 #include <system_error>
 
 #include "mailai/error_message.h"
+#include "mailbox_settings.h"
 
 namespace mailai {
 
@@ -32,23 +33,13 @@ Error make_config_error(const std::string& message) {
 
 Environment read_runtime_environment() {
     Environment env;
-    for (const char* name :
-        {"MAILAI_DATA_DIR",
-            "XDG_DATA_HOME",
-            "XDG_CONFIG_HOME",
-            "HOME",
-            "MAILAI_EMAIL",
-            "MAILAI_IMAP_HOST",
-            "MAILAI_IMAP_USER",
-            "MAILAI_ACCOUNT_ID",
-            "MAILAI_ACCOUNT_NAME",
-            "MAILAI_PASSWORD_ENV",
-            "MAILAI_IMAP_TLS",
-            "MAILAI_IMAP_PORT",
-            "MAILAI_IMAP_CA_FILE"}) {
+    const auto read = [&](const char* name) {
         if (const char* value = std::getenv(name))
             env.emplace(name, value);
-    }
+    };
+    for (const auto* name : settings::profile_fields) read(name);
+    for (const auto* name : {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "HOME", "MAILAI_PASSWORD_ENV"})
+        read(name);
     return env;
 }
 
@@ -71,7 +62,7 @@ Result<std::filesystem::path> resolve_data_dir(const Environment& env) {
 }
 
 Result<RuntimeConfig> parse_sync_config(const Environment& env) {
-    for (const char* name : {"MAILAI_EMAIL", "MAILAI_IMAP_HOST", "MAILAI_IMAP_USER"}) {
+    for (const char* name : settings::identity_settings) {
         if (config_value(env, name).empty()) {
             return std::unexpected(
                 make_config_error(error_message::config::required_setting + std::string(name)));
@@ -104,14 +95,12 @@ Result<RuntimeConfig> parse_sync_config(const Environment& env) {
             make_config_error(error_message::config::invalid_credential_reference));
     }
 
-    auto tls = config_value(env, "MAILAI_IMAP_TLS", "implicit");
-
-    if (tls == "starttls") {
-        config.imap.tls_mode = TlsMode::starttls;
-        config.imap.port = 143;
-    } else if (tls != "implicit") {
+    const auto tls = parse_tls_mode(
+        config_value(env, "MAILAI_IMAP_TLS", std::string{tls_mode_name(config.imap.tls_mode)}));
+    if (!tls)
         return std::unexpected(make_config_error(error_message::config::invalid_tls));
-    }
+    config.imap.tls_mode = *tls;
+    config.imap.port = default_imap_port(*tls);
 
     const auto port_text = config_value(env, "MAILAI_IMAP_PORT");
 

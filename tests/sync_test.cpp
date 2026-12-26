@@ -135,6 +135,7 @@ void test_initial_limit_and_incremental_recovery() {
         "confirmed remote disappearance stops retries");
     expect(first->failures[0].key.uid == 6 && first->failures[1].key.uid == 7 &&
                first->failures[1].error.code == ErrorCode::parse_error &&
+               first->failures[1].error.recovery == RecoveryAction::reparse &&
                first->failures[1].error.account_id == "school" &&
                first->failures[1].error.mail_id &&
                first->failures[2].error.code == ErrorCode::remote_gone,
@@ -348,7 +349,9 @@ void test_slow_fetch_and_oversize() {
             imap_detail::FetchTransfer transfer{key, key.uid_validity};
             expect(!transfer.append_header("* 1 FETCH (UID 101 BODY[] {20971521}\r\n"),
                 "abort before accepting an oversized literal");
-            return transfer.finish();
+            auto result = transfer.finish();
+            expect(!result, "oversized FETCH must fail before providing a mail");
+            return std::unexpected(std::move(result.error()));
         }
         now = 500;
         return std::unexpected(network_failure());
@@ -371,6 +374,27 @@ void test_slow_fetch_and_oversize() {
         "only manual retry may download a previously oversized message");
 }
 
+void test_local_provider_failure() {
+    TempDirectory directory;
+    auto store = open_store(directory.path() / "local-credential.sqlite3");
+    auto settings = config();
+    settings.credential_provider = []() -> Result<std::string> {
+        return std::unexpected(Error{
+            ErrorCode::auth_error,
+            "Missing local credential",
+            {},
+            {},
+            "keychain",
+            RecoveryAction::login
+        });
+    };
+    const auto result = sync_inbox(store, settings);
+    expect(!result && result.error().code == ErrorCode::config_error &&
+               result.error().recovery == RecoveryAction::login &&
+               store.auth_paused("school", "INBOX") == false,
+        "local credential lookup failed before remote authentication");
+}
+
 void test_retry_policy_and_auth_pause() {
     TempDirectory directory;
     const auto path = directory.path() / "retry.sqlite3";
@@ -381,7 +405,12 @@ void test_retry_policy_and_auth_pause() {
     mail.failures.emplace(103, network_failure(ErrorCode::remote_gone));
     {
         auto store = open_store(path);
-        expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 10), 3, 0, 3);
+        const auto failed = sync_detail::sync_inbox(store, config(), mail.source(), 10);
+        expect_summary(failed, 3, 0, 3);
+        expect(failed->failures[0].error.recovery == RecoveryAction::retry_download &&
+                   failed->failures[1].error.recovery == RecoveryAction::none &&
+                   failed->failures[2].error.recovery == RecoveryAction::none,
+            "only the manually recoverable download needs a hint");
         expect_pending(store, {102});
     }
     auto store = open_store(path);
@@ -405,12 +434,14 @@ void test_retry_policy_and_auth_pause() {
     mail.failures.emplace(104, network_failure(ErrorCode::auth_error));
     const auto denied = sync_detail::sync_inbox(store, config(), mail.source(), 90);
     expect(!denied && denied.error().code == ErrorCode::auth_error &&
+               denied.error().recovery == RecoveryAction::resume_sync &&
                mail.requested == std::vector<std::uint32_t>{104},
         "stop on first authentication failure");
     const auto snapshots = mail.snapshots;
     auto reopened = open_store(path);
     mail.failures.clear();
-    expect(!sync_detail::sync_inbox(reopened, config(), mail.source(), 100) &&
+    const auto paused = sync_detail::sync_inbox(reopened, config(), mail.source(), 100);
+    expect(!paused && paused.error().recovery == RecoveryAction::resume_sync &&
                mail.snapshots == snapshots,
         "authentication pause survives restart without new requests");
     mail.snapshot_error = network_failure();
@@ -587,6 +618,13 @@ void test_source_key_mismatch_and_outcome_failure() {
     expect_pending(store, {});
     expect(db.integer("SELECT count(*) FROM messages") == 2,
         "committed messages must survive an outcome write failure");
+    mail.snapshot_error = network_failure(ErrorCode::auth_error);
+    const auto denied = sync_detail::sync_inbox(store, config(), mail.source(), 21);
+    expect(!denied && denied.error().code == ErrorCode::storage_error &&
+               denied.error().recovery == RecoveryAction::none &&
+               db.integer("SELECT auth_paused FROM sync_state") == 0,
+        "a rejected pause write must not advertise a persisted pause");
+    mail.snapshot_error.reset();
     db.execute("DROP TRIGGER reject_outcome");
     mail.requested.clear();
     expect_summary(sync_detail::sync_inbox(store, config(), mail.source(), 30), 0, 0, 0);
@@ -599,6 +637,7 @@ void test_source_key_mismatch_and_outcome_failure() {
 int main() {
     try {
         test_initial_limit_and_incremental_recovery();
+        test_local_provider_failure();
         test_retry_policy_and_auth_pause();
         test_slow_fetch_and_oversize();
         test_history_backfill_keeps_incremental_sync_and_retries();

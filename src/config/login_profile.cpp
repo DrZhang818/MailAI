@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "mailai/error_message.h"
+#include "mailbox_settings.h"
 #include "util/secure_fs.h"
 
 namespace mailai {
@@ -28,29 +29,12 @@ namespace message = error_message::profile;
 constexpr char kProfileFilename[] = "login.conf";
 constexpr std::size_t kMaxProfileBytes = 64 * 1024;
 
-constexpr std::array<std::string_view, 9> kProfileFields{
-    "MAILAI_EMAIL",
-    "MAILAI_IMAP_HOST",
-    "MAILAI_IMAP_USER",
-    "MAILAI_ACCOUNT_ID",
-    "MAILAI_ACCOUNT_NAME",
-    "MAILAI_IMAP_TLS",
-    "MAILAI_IMAP_PORT",
-    "MAILAI_IMAP_CA_FILE",
-    "MAILAI_DATA_DIR",
-};
-
 Error profile_error(const char* detail) {
     return {ErrorCode::config_error, detail, std::nullopt, std::nullopt, "config.profile"};
 }
 
 bool allowed_field(std::string_view field) {
-    return std::ranges::find(kProfileFields, field) != kProfileFields.end();
-}
-
-bool valid_value(std::string_view value) {
-    constexpr std::string_view invalid_bytes{"\r\n\0", 3};
-    return value.find_first_of(invalid_bytes) == std::string_view::npos;
+    return std::ranges::find(settings::profile_fields, field) != settings::profile_fields.end();
 }
 
 using secure_fs::UniqueFd;
@@ -155,7 +139,7 @@ Result<Environment> parse_profile(std::string_view contents) {
         contents.remove_prefix(end == std::string_view::npos ? contents.size() : end + 1);
 
         const auto separator = line.find('=');
-        if (separator == std::string_view::npos || !valid_value(line)) {
+        if (separator == std::string_view::npos || !settings::valid_profile_value(line)) {
             return std::unexpected(profile_error(message::malformed));
         }
         const auto field = line.substr(0, separator);
@@ -174,7 +158,7 @@ Result<std::string> serialize_profile(const Environment& env, const Environment&
     for (const auto& [field, value] : input) {
         if (!allowed_field(field))
             continue;
-        if (!valid_value(value))
+        if (!settings::valid_profile_value(value))
             return std::unexpected(profile_error(message::invalid_value));
         profile.emplace(field, value);
     }
@@ -187,12 +171,13 @@ Result<std::string> serialize_profile(const Environment& env, const Environment&
     const auto data_dir = resolve_data_dir(directory_env);
     if (!data_dir)
         return std::unexpected(data_dir.error());
-    if (!valid_value(data_dir->native())) {
+    if (!settings::valid_profile_value(data_dir->native())) {
         return std::unexpected(profile_error(message::invalid_value));
     }
     std::error_code error;
     const auto absolute_dir = fs::absolute(*data_dir, error);
-    if (error || !absolute_dir.is_absolute() || !valid_value(absolute_dir.native())) {
+    if (error || !absolute_dir.is_absolute() ||
+        !settings::valid_profile_value(absolute_dir.native())) {
         return std::unexpected(profile_error(message::absolute_data_dir_failed));
     }
     profile["MAILAI_DATA_DIR"] = absolute_dir.string();
@@ -294,14 +279,14 @@ Result<std::filesystem::path> resolve_login_profile_dir(const Environment& env) 
     if (const auto it = env.find("XDG_CONFIG_HOME"); it != env.end()) {
         const fs::path xdg_dir(it->second);
         if (xdg_dir.is_absolute()) {
-            if (!valid_value(it->second))
+            if (!settings::valid_profile_value(it->second))
                 return std::unexpected(profile_error(message::invalid_value));
             return xdg_dir / "mail-ai-assistant";
         }
     }
     if (const auto it = env.find("HOME"); it != env.end()) {
         const fs::path home(it->second);
-        if (home.is_absolute() && valid_value(it->second)) {
+        if (home.is_absolute() && settings::valid_profile_value(it->second)) {
             return home / ".config" / "mail-ai-assistant";
         }
     }

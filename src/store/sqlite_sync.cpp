@@ -13,6 +13,7 @@
 #include "mailai/store.h"
 #include "sqlite_rows.h"
 #include "sqlite_utils.h"
+#include "sync_policy.h"
 
 namespace mailai {
 using store_detail::SqlContext;
@@ -230,16 +231,27 @@ Result<std::vector<RemoteKey>> SqliteStore::due_downloads(
     const AccountId& account_id, std::string_view folder, std::int64_t now, bool retry) {
     const SqlContext context{db_, "storage.pending", account_id};
     constexpr const char* sql = R"sql(
-        SELECT p.uid_validity, p.uid
+        SELECT p.uid_validity, p.uid, p.retryable, coalesce(p.last_error_code,'')
         FROM sync_pending AS p JOIN sync_state AS s USING(account_id,folder,uid_validity)
         WHERE p.account_id=?1 AND p.folder=?2
-          AND ((p.retryable=1 AND (?4 OR p.next_retry_at IS NULL OR p.next_retry_at<=?3))
-               OR (?4 AND p.last_error_code='message_too_large'))
+          AND (?4 OR (p.retryable=1 AND (p.next_retry_at IS NULL OR p.next_retry_at<=?3)))
         ORDER BY p.uid
     )sql";
     std::vector<RemoteKey> result;
-    auto rows = context.scan(
-        sql, {account_id, folder, now, retry}, PendingCollector{account_id, folder, result});
+    auto rows =
+        context.scan(sql, {account_id, folder, now, retry}, [&](const SqlRow& row) -> Status {
+            std::uint32_t validity{}, uid{};
+            bool retryable{};
+            std::string last_error;
+            if (auto decoded = row.read(validity, uid, retryable, last_error); !decoded)
+                return decoded;
+            if (!sync_policy::accepts_download(retryable, last_error))
+                return {};
+            if (!validity || !uid)
+                return row.fail(error_message::storage::invalid_pending_job);
+            result.emplace_back(account_id, std::string{folder}, validity, uid);
+            return {};
+        });
     if (!rows)
         return std::unexpected(rows.error());
     return result;

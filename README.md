@@ -242,7 +242,8 @@ if most messages are already cached.
 | --- | --- |
 | Temporary network or service failure | After two in-request retries, a failed download becomes eligible after 60 seconds. The delay doubles up to one hour. A later sync processes due jobs. |
 | Message over 20 MiB | Ordinary sync skips it. `sync --retry` retries paused downloads and bypasses delays once. The size limit still applies. |
-| Authentication failure | The account pauses. Correct the credentials, then use `sync --retry` to resume. |
+| Missing saved password | Run `login` to save a password. A local lookup failure does not pause the account. |
+| Server rejects authentication | Once the cache records the pause, correct the credentials and use `sync --retry` to resume. |
 | MIME parsing failure | `sync --reparse` uses locally saved originals in the current INBOX without credentials or IMAP. It preserves local IDs and does not advance online sync timestamps. |
 | Message deleted remotely | No further download, even on manual retry. |
 
@@ -251,7 +252,9 @@ ASCII letters are case-insensitive. Search terms without ASCII letters
 avoid lowercasing the text. Matching still scans candidate rows, so a
 large body search can take longer than a list query.
 
-`inbox --account all` is equivalent to `inbox`. The `show` argument is the
+`inbox --account all` is equivalent to `inbox`. An absent cache produces an empty
+list. Filtering by a specific account in that cache returns `unknown_account`,
+just as it would in an empty database. The `show` argument is the
 message ID, not a row number. It must be a positive decimal integer in the
 unsigned 64-bit range. Successful output goes to stdout; errors go to stderr.
 
@@ -346,11 +349,14 @@ The executable entry point is `src/main.cpp`, while implementation files are
 grouped by responsibility:
 
 - `src/cli/`: command-line arguments, login prompts, and terminal output.
-- `src/app/`: business services and synchronization orchestration.
+- `src/app/` assembles command services and coordinates synchronization.
+  [Sync policies](src/sync_policy.h) define retry eligibility, backoff and
+  recovery hints shared by the sync service and storage layer.
 - `src/config/`: runtime configuration, remembered login profiles, and Keychain access.
 - `src/mail/` contains IMAP transport and protocol parsing, MIME parsing, and
   HTML text and table extraction in `html_extract.{h,cpp}`.
-- `src/store/`: SQLite persistence and data-directory locking.
+- `src/store/` handles SQLite persistence. [Cache access](src/store/cache.cpp)
+  checks file permissions and holds the directory lock until the writer closes.
 - `src/util/` contains shared file descriptor and directory operations.
 
 Public core-library headers remain in `include/mailai/`. Internal headers

@@ -16,7 +16,7 @@ struct sqlite3;
 
 namespace mailai {
 
-enum class OpenMode { read_only, read_write_create };
+enum class OpenMode { read_only, read_write_create, read_write_existing };
 
 class SqliteStore {
 public:

@@ -48,6 +48,7 @@ add_library(mailai_core STATIC
     src/mail/imap.cpp
     src/mail/imap_protocol.cpp
     src/mail/mime.cpp
+    src/store/cache.cpp
     src/store/data_dir_lock.cpp
     src/store/sqlite_store.cpp
     src/store/sqlite_sync.cpp
@@ -153,6 +154,7 @@ set(MAILAI_MIME_FIXTURES "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mime")
 enable_testing()
 
 mailai_add_unit_test(inbox SOURCES tests/inbox_test.cpp)
+mailai_add_unit_test(services SOURCES tests/services_test.cpp LIBRARIES SQLite3::SQLite3)
 mailai_add_unit_test(cli INTERNAL SOURCES tests/cli_test.cpp ${MAILAI_CLI_SOURCES})
 mailai_add_unit_test(config SOURCES tests/config_test.cpp)
 mailai_add_unit_test(login_profile SOURCES tests/login_profile_test.cpp)

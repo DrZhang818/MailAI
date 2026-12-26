@@ -17,11 +17,32 @@ using Environment = std::map<std::string, std::string>;
 
 enum class TlsMode { implicit, starttls };
 
+constexpr std::string_view tls_mode_name(TlsMode mode) {
+    switch (mode) {
+        case TlsMode::implicit:
+            return "implicit";
+        case TlsMode::starttls:
+            return "starttls";
+    }
+    return {};
+}
+
+constexpr std::optional<TlsMode> parse_tls_mode(std::string_view name) {
+    for (const auto mode : {TlsMode::implicit, TlsMode::starttls})
+        if (name == tls_mode_name(mode))
+            return mode;
+    return std::nullopt;
+}
+
+constexpr std::uint16_t default_imap_port(TlsMode mode) {
+    return mode == TlsMode::implicit ? 993 : 143;
+}
+
 struct ImapSettings {
     std::string host;
     std::string username;
     std::string credential_env;
-    std::uint16_t port{993};
+    std::uint16_t port{default_imap_port(TlsMode::implicit)};
     TlsMode tls_mode{TlsMode::implicit};
     std::chrono::milliseconds connect_timeout{10000};
     std::chrono::milliseconds total_timeout{30000};

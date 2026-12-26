@@ -220,6 +220,8 @@ std::unexpected<Error> SqlContext::fail(
 }
 
 std::unexpected<Error> SqlContext::fail(Error error) const {
+    if (error.stage.empty())
+        error.stage = stage_;
     if (account_id_)
         error.account_id = account_id_;
     if (mail_id_)

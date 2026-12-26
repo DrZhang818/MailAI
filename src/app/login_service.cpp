@@ -1,38 +1,25 @@
 #include "login_service.h"
 
-#include <array>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "config/mailbox_settings.h"
 #include "mailai/data_dir_lock.h"
 #include "mailai/error_message.h"
 #include "mailai/login_profile.h"
-#include "mailai/store.h"
+#include "store/cache.h"
 
 namespace mailai::login_detail {
 namespace {
 
 namespace errors = error_message::login;
 
-constexpr std::array identity_settings{"MAILAI_EMAIL", "MAILAI_IMAP_HOST", "MAILAI_IMAP_USER"};
-
-constexpr std::array nonsecret_settings{
-    "MAILAI_EMAIL",
-    "MAILAI_IMAP_HOST",
-    "MAILAI_IMAP_USER",
-    "MAILAI_ACCOUNT_ID",
-    "MAILAI_ACCOUNT_NAME",
-    "MAILAI_IMAP_TLS",
-    "MAILAI_IMAP_PORT",
-    "MAILAI_IMAP_CA_FILE",
-    "MAILAI_DATA_DIR"
-};
-
-std::unexpected<Error> login_error(ErrorCode code, std::string_view message) {
-    return std::unexpected(Error{code, std::string{message}, {}, {}, "login"});
+std::unexpected<Error> login_error(
+    ErrorCode code, std::string_view message, RecoveryAction recovery = RecoveryAction::none) {
+    return std::unexpected(Error{code, std::string{message}, {}, {}, "login", recovery});
 }
 
 bool set_value(const Environment& env, const char* name) {
@@ -41,7 +28,7 @@ bool set_value(const Environment& env, const char* name) {
 }
 
 bool explicit_mailbox(const Environment& env) {
-    for (const auto* name : identity_settings)
+    for (const auto* name : settings::identity_settings)
         if (env.contains(name))
             return true;
     return false;
@@ -72,7 +59,7 @@ std::string credential_key(const std::filesystem::path& directory, const Runtime
     append(config.imap.host);
     append(config.imap.username);
     append(std::to_string(config.imap.port));
-    append(config.imap.tls_mode == TlsMode::implicit ? "implicit" : "starttls");
+    append(tls_mode_name(config.imap.tls_mode));
     return key;
 }
 
@@ -83,7 +70,7 @@ Environment profile_from(const RuntimeConfig& config) {
         {"MAILAI_IMAP_USER", config.imap.username},
         {"MAILAI_ACCOUNT_ID", config.account.id},
         {"MAILAI_ACCOUNT_NAME", config.account.display_name},
-        {"MAILAI_IMAP_TLS", config.imap.tls_mode == TlsMode::implicit ? "implicit" : "starttls"},
+        {"MAILAI_IMAP_TLS", std::string{tls_mode_name(config.imap.tls_mode)}},
         {"MAILAI_IMAP_PORT", std::to_string(config.imap.port)},
         {"MAILAI_DATA_DIR", config.data_dir.string()}
     };
@@ -93,17 +80,10 @@ Environment profile_from(const RuntimeConfig& config) {
 }
 
 bool valid_profile_values(const Environment& profile) {
-    for (const auto& [name, value] : profile) {
-        if (value.empty() || value.find_first_of("\r\n") != std::string::npos ||
-            value.find('\0') != std::string::npos)
+    for (const auto& [name, value] : profile)
+        if (value.empty() || !settings::valid_profile_value(value))
             return false;
-    }
     return true;
-}
-
-bool valid_host(std::string_view host) {
-    return !host.empty() && host.find_first_of("/\\@?# \t\r\n") == std::string_view::npos &&
-           host.find('\0') == std::string_view::npos;
 }
 
 Result<std::filesystem::path> canonical_profile_directory(const Environment& env) {
@@ -124,16 +104,12 @@ Status validate_cache_destination(const RuntimeConfig& config) {
         return {};
     if (error || !std::filesystem::is_directory(directory))
         return login_error(ErrorCode::config_error, errors::invalid_cache_directory);
-    const auto path = config.data_dir / "cache.sqlite3";
-    const auto cache = std::filesystem::status(path, error);
-    if (error == std::errc::no_such_file_or_directory)
-        return {};
-    if (error || !std::filesystem::is_regular_file(cache))
-        return login_error(ErrorCode::config_error, errors::invalid_cache_directory);
-    auto store = SqliteStore::open(path, OpenMode::read_only);
+    auto store = cache::open_reader(config.data_dir);
     if (!store)
         return std::unexpected(store.error());
-    return store->check_account_identity(config.account, config.imap);
+    if (!*store)
+        return {};
+    return (*store)->check_account_identity(config.account, config.imap);
 }
 
 Result<std::optional<Environment>> remembered_profile(const Environment& env) {
@@ -162,16 +138,16 @@ Result<Environment> login_defaults(const Environment& env) {
     Environment defaults = saved->value_or(Environment{});
     // 显式身份发生变化时，不把旧服务器或旧用户名作为新邮箱的默认值。
     bool changed = false;
-    for (const auto* name : identity_settings) {
+    for (const auto* name : settings::identity_settings) {
         if (set_value(env, name) && set_value(defaults, name) && env.at(name) != defaults.at(name))
             changed = true;
     }
     if (changed) {
-        for (const auto* name : nonsecret_settings)
+        for (const auto* name : settings::profile_fields)
             if (std::string_view{name} != "MAILAI_DATA_DIR")
                 defaults.erase(name);
     }
-    for (const auto* name : nonsecret_settings) copy_setting(defaults, env, name);
+    for (const auto* name : settings::profile_fields) copy_setting(defaults, env, name);
     for (const auto* name : {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"})
         copy_setting(defaults, env, name);
 
@@ -202,7 +178,7 @@ Result<RuntimeConfig> resolve_sync_settings(
     if (!saved)
         return std::unexpected(saved.error());
     if (!*saved)
-        return login_error(ErrorCode::config_error, errors::login_required);
+        return login_error(ErrorCode::config_error, errors::login_required, RecoveryAction::login);
     if (!credentials.read)
         return login_error(ErrorCode::config_error, errors::invalid_service);
 
@@ -217,7 +193,7 @@ Result<RuntimeConfig> resolve_sync_settings(
     if (!saved)
         return std::unexpected(saved.error());
     if (!*saved)
-        return login_error(ErrorCode::config_error, errors::login_required);
+        return login_error(ErrorCode::config_error, errors::login_required, RecoveryAction::login);
 
     auto config = parse_sync_config(**saved);
     if (!config)
@@ -228,7 +204,9 @@ Result<RuntimeConfig> resolve_sync_settings(
     if (!password)
         return std::unexpected(password.error());
     if (!*password || (**password).empty() || (**password).find('\0') != std::string::npos)
-        return login_error(ErrorCode::auth_error, error_message::keychain::missing_password);
+        return login_error(ErrorCode::auth_error,
+            error_message::keychain::missing_password,
+            RecoveryAction::login);
     config->credential_provider = [password = std::move(**password)] { return password; };
     return config;
 }
@@ -243,13 +221,13 @@ Status remember_login(const Environment& env,
     if (password.empty() || password.find('\0') != std::string_view::npos)
         return login_error(ErrorCode::invalid_argument, errors::invalid_login);
 
-    Environment settings;
-    for (const auto* name : nonsecret_settings) copy_setting(settings, input, name);
-    for (const auto* name : {"HOME", "XDG_DATA_HOME"}) copy_setting(settings, env, name);
-    auto config = parse_sync_config(settings);
+    Environment input_settings;
+    for (const auto* name : settings::profile_fields) copy_setting(input_settings, input, name);
+    for (const auto* name : {"HOME", "XDG_DATA_HOME"}) copy_setting(input_settings, env, name);
+    auto config = parse_sync_config(input_settings);
     if (!config)
         return std::unexpected(config.error());
-    if (!valid_host(config->imap.host))
+    if (!settings::valid_email(config->account.address) || !settings::valid_host(config->imap.host))
         return login_error(ErrorCode::invalid_argument, errors::invalid_login);
 
     std::error_code error;

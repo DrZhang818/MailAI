@@ -8,6 +8,7 @@
 namespace mailai::sync_detail {
 
 // 只替换远端邮件源，业务流程、MIME 解析和持久化共用真实实现。
+// auth_error 表示服务器拒绝认证，本地凭据不可用时使用 config_error。
 struct MailSource {
     std::function<Result<MailboxSnapshot>(const RuntimeConfig&, const DiscoveryRequest&)>
         read_snapshot;

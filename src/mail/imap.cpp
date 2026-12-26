@@ -182,8 +182,7 @@ Result<imap_detail::CurlHandle> make_imap_handle_impl(
         return fail(errors::invalid_mailbox_path);
     }
 
-    if (imap.port == 0 ||
-        (imap.tls_mode != TlsMode::implicit && imap.tls_mode != TlsMode::starttls)) {
+    if (imap.port == 0 || tls_mode_name(imap.tls_mode).empty()) {
         return fail(errors::invalid_port_or_tls);
     }
 
@@ -203,8 +202,13 @@ Result<imap_detail::CurlHandle> make_imap_handle_impl(
     std::string password;
     if (config.credential_provider) {
         auto supplied = config.credential_provider();
-        if (!supplied)
-            return std::unexpected(supplied.error());
+        if (!supplied) {
+            // 与缺少环境变量密码一致。此时还没有请求服务器，不能当作远端认证拒绝。
+            auto error = std::move(supplied.error());
+            if (error.code == ErrorCode::auth_error)
+                error.code = ErrorCode::config_error;
+            return std::unexpected(std::move(error));
+        }
         password = std::move(*supplied);
     } else if (const char* password_value = std::getenv(imap.credential_env.c_str())) {
         password = password_value;
@@ -531,22 +535,20 @@ Result<FetchedMail> ImapSession::fetch_mail(const RemoteKey& key) {
             curl_easy_getinfo(*handle, CURLINFO_NUM_CONNECTS, &new_connects) != CURLE_OK ||
             new_connects > 0;
 
-        if (status != CURLE_OK) {
-            state_->reset();
-            return transfer.finish(
-                make_error(classify_transfer_error(status),
-                    std::string(errors::fetch_request_failed) + ": " + curl_easy_strerror(status)),
-                require_observed_validity);
-        }
+        std::optional<Error> transport_error;
+        if (status != CURLE_OK)
+            transport_error = make_error(classify_transfer_error(status),
+                std::string(errors::fetch_request_failed) + ": " + curl_easy_strerror(status));
 
-        auto result = transfer.finish(std::nullopt, require_observed_validity);
-        if (result || (result.error().code == ErrorCode::remote_gone &&
-                          result.error().message == errors::remote_mail_gone)) {
-            state_->selected_uid_validity = key.uid_validity;
-        } else {
+        auto result = transfer.finish(std::move(transport_error), require_observed_validity);
+        if (!result) {
             state_->reset();
+            return std::unexpected(std::move(result.error()));
         }
-        return result;
+        state_->selected_uid_validity = key.uid_validity;
+        if (!*result)
+            return std::unexpected(make_error(ErrorCode::remote_gone, errors::remote_mail_gone));
+        return std::move(**result);
     };
 
     return retry_imap(fetch_once);

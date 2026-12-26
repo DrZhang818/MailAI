@@ -93,6 +93,22 @@ void print_error(std::ostream& err, const Error& error) {
         err << ']';
     }
     err << '\n';
+    switch (error.recovery) {
+        case RecoveryAction::none:
+            break;
+        case RecoveryAction::login:
+            err << error_message::login::login_hint << '\n';
+            break;
+        case RecoveryAction::resume_sync:
+            err << error_message::sync::auth_paused << '\n';
+            break;
+        case RecoveryAction::retry_download:
+            err << error_message::sync::manual_retry << '\n';
+            break;
+        case RecoveryAction::reparse:
+            err << error_message::sync::local_retry << '\n';
+            break;
+    }
 }
 
 void print_inbox(std::ostream& out,
@@ -172,10 +188,6 @@ void print_sync_summary(std::ostream& out, std::ostream& err, const SyncSummary&
     for (const auto& failure : summary.failures) {
         err << "UID " << failure.key.uid << " (UIDVALIDITY " << failure.key.uid_validity << "): ";
         print_error(err, failure.error);
-        if (failure.error.code == ErrorCode::message_too_large)
-            err << error_message::sync::manual_retry << '\n';
-        if (failure.error.code == ErrorCode::parse_error)
-            err << error_message::sync::local_retry << '\n';
     }
 }
 

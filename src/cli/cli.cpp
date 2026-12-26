@@ -173,11 +173,15 @@ ParseResult parse_command(std::span<const std::string> args) {
 }
 
 int execute_inbox(const Command& command,
-    const MailServices& services,
+    const ListInbox& list,
     std::ostream& out,
     std::ostream& err,
     const TerminalOptions& terminal) {
-    auto result = services.list(command.source, command.query);
+    if (!list) {
+        err << error_message::cli::service_unavailable << '\n';
+        return 1;
+    }
+    auto result = list(command.source, command.query);
     if (!result) {
         print_error(err, result.error());
         return 1;
@@ -187,11 +191,15 @@ int execute_inbox(const Command& command,
 }
 
 int execute_show(const Command& command,
-    const MailServices& services,
+    const FindMail& find,
     std::ostream& out,
     std::ostream& err,
     const TerminalOptions& terminal) {
-    auto result = services.find(command.source, command.id);
+    if (!find) {
+        err << error_message::cli::service_unavailable << '\n';
+        return 1;
+    }
+    auto result = find(command.source, command.id);
     if (!result) {
         print_error(err, result.error());
         return 1;
@@ -201,13 +209,14 @@ int execute_show(const Command& command,
 }
 
 int execute_sync(
-    const Command& command, const MailServices& services, std::ostream& out, std::ostream& err) {
-    auto result = services.sync(command.options);
+    const Command& command, const SyncInbox& sync, std::ostream& out, std::ostream& err) {
+    if (!sync) {
+        err << error_message::cli::service_unavailable << '\n';
+        return 1;
+    }
+    auto result = sync(command.options);
     if (!result) {
         print_error(err, result.error());
-        if (result.error().code == ErrorCode::auth_error &&
-            result.error().message != error_message::sync::auth_paused)
-            err << error_message::sync::auth_paused << '\n';
         return 1;
     }
     print_sync_summary(out, err, *result);
@@ -236,15 +245,20 @@ int run_cli(const std::vector<std::string>& args,
             print_help(out);
             return 0;
         case CommandKind::inbox:
-            return execute_inbox(*command, services, out, err, terminal);
+            return execute_inbox(*command, services.list, out, err, terminal);
         case CommandKind::show:
-            return execute_show(*command, services, out, err, terminal);
+            return execute_show(*command, services.find, out, err, terminal);
         case CommandKind::sync:
-            return execute_sync(*command, services, out, err);
+            return execute_sync(*command, services.sync, out, err);
         case CommandKind::login:
-            return execute_login(services, out, err, login_input, command->advanced_login);
+            return execute_login(services.login_defaults,
+                services.login,
+                out,
+                err,
+                login_input,
+                command->advanced_login);
         case CommandKind::logout:
-            return execute_logout(services, out, err);
+            return execute_logout(services.logout, out, err);
     }
     return 2;
 }

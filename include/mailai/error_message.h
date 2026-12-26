@@ -5,6 +5,8 @@ namespace mailai::error_message::common {
 inline constexpr char unknown_account[] = "Unknown account";
 inline constexpr char mail_account_missing[] = "Mail account does not exist";
 inline constexpr char invalid_query[] = "Invalid order, limit or offset";
+inline constexpr char invalid_source[] = "Invalid mail data source";
+inline constexpr char invalid_sync_options[] = "Invalid sync mode or incompatible history limit";
 inline constexpr char invalid_mail_id[] = "Mail ID must be greater than zero";
 inline constexpr char mail_not_found[] = "Mail not found";
 
@@ -27,6 +29,7 @@ inline constexpr char invalid_history_count[] = "History count must be a positiv
 inline constexpr char find_usage[] =
     "Usage: find <keyword> [--sort id|time] [--limit N] [--offset N]";
 inline constexpr char invalid_command[] = "Unknown command";
+inline constexpr char service_unavailable[] = "Requested mail service is unavailable";
 inline constexpr char execution_failed[] = "Application execution failed";
 
 }  // namespace mailai::error_message::cli
@@ -60,8 +63,8 @@ inline constexpr char invalid_credential_reference[] =
 
 namespace mailai::error_message::login {
 
-inline constexpr char login_required[] =
-    "No saved mailbox configuration; run mail_assistant login first";
+inline constexpr char login_required[] = "No saved mailbox configuration";
+inline constexpr char login_hint[] = "Run mail_assistant login first";
 inline constexpr char invalid_login[] = "Mailbox settings or password are invalid";
 inline constexpr char absolute_data_dir_failed[] = "Cannot resolve an absolute cache directory";
 inline constexpr char rollback_failed[] =
@@ -214,6 +217,7 @@ namespace mailai::error_message::sync {
 
 inline constexpr char source_stage[] = "sync.source";
 inline constexpr char fetch_stage[] = "sync.fetch";
+inline constexpr char auth_required[] = "Account requires reauthentication";
 inline constexpr char auth_paused[] =
     "Sync paused after authentication failure. Fix credentials and run sync --retry";
 inline constexpr char manual_retry[] =
@@ -254,8 +258,8 @@ namespace mailai::error_message::keychain {
 inline constexpr char unsupported[] = "Keychain credentials require macOS";
 inline constexpr char invalid_account[] = "Invalid Keychain account key";
 inline constexpr char invalid_password[] = "Invalid IMAP password";
-inline constexpr char missing_password[] = "No saved IMAP password; run login first";
-inline constexpr char invalid_saved_password[] = "Saved IMAP password is invalid; run login again";
+inline constexpr char missing_password[] = "No saved IMAP password";
+inline constexpr char invalid_saved_password[] = "Saved IMAP password is invalid";
 inline constexpr char query_failed[] = "Cannot prepare Keychain query";
 inline constexpr char read_failed[] = "Cannot read IMAP password from Keychain";
 inline constexpr char write_failed[] = "Cannot save IMAP password in Keychain";

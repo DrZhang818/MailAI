@@ -102,12 +102,16 @@ constexpr std::string_view error_code_name(ErrorCode code) {
     return {};
 }
 
+// 同一错误码在不同流程中可能需要不同操作。仅由掌握实际状态的调用方填写。
+enum class RecoveryAction { none, login, resume_sync, retry_download, reparse };
+
 struct Error {
     ErrorCode code;
     std::string message;
     std::optional<AccountId> account_id;
     std::optional<MailId> mail_id;
     std::string stage{};
+    RecoveryAction recovery{RecoveryAction::none};
 };
 
 template <class T>

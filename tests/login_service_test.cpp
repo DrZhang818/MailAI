@@ -98,7 +98,10 @@ void test_login_remember_and_logout() {
         "logout erases the remembered credential");
     expect(resolve_cache_directory(env) == cache,
         "logout leaves the original cache directory selected");
-    expect(!resolve_sync_settings(env, keychain), "sync after logout requires login");
+    const auto missing = resolve_sync_settings(env, keychain);
+    expect(!missing && missing.error().code == ErrorCode::auth_error &&
+               missing.error().recovery == RecoveryAction::login && !std::filesystem::exists(cache),
+        "sync after logout requires login without creating or pausing a cache");
     expect(forget_login(env, keychain).has_value(), "logout is idempotent");
 }
 
@@ -210,6 +213,15 @@ void test_existing_cache_identity() {
     expect(!remember_login(env, input, "synthetic", credentials.store(), unexpected_verification) &&
                credentials.writes == 0,
         "different account cannot reuse a conflicting local cache");
+    input = input_for(dir.path() / "unused");
+    input["MAILAI_EMAIL"] = "invalid";
+    expect(!remember_login(env, input, "synthetic", credentials.store(), unexpected_verification),
+        "direct login and CLI require a mailbox address");
+    input["MAILAI_EMAIL"] = "student@example.test";
+    input["MAILAI_IMAP_HOST"] = "bad\x01host";
+    expect(!remember_login(env, input, "synthetic", credentials.store(), unexpected_verification),
+        "control characters cannot reach server verification");
+    input = input_for(dir.path());
     const auto regular_file = dir.path() / "regular-file";
     std::ofstream{regular_file} << "not a directory";
     input["MAILAI_DATA_DIR"] = regular_file.string();
