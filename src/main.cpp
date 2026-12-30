@@ -14,9 +14,9 @@ int main(int argc, char* argv[]) {
             args.emplace_back(argv[i]);
         }
 
-        const auto services = mailai::make_runtime_services(mailai::read_runtime_environment());
+        const auto operations = mailai::make_runtime_operations(mailai::read_runtime_environment());
         return mailai::cli::run_cli(args,
-            services,
+            operations,
             std::cout,
             std::cerr,
             mailai::cli::detect_terminal_options(),

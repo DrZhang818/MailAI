@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "mailai/services.h"
+#include "mailai/operations.h"
 #include "test_support.h"
 
 namespace {
@@ -37,18 +37,18 @@ struct CliResult {
 };
 
 CliResult invoke_with(const std::vector<std::string>& args,
-    const MailServices& services,
+    const MailOperations& operations,
     cli::TerminalOptions terminal = {},
     const cli::LoginInput& input = {}) {
     std::ostringstream out;
     std::ostringstream err;
-    const int code = cli::run_cli(args, services, out, err, terminal, input);
+    const int code = cli::run_cli(args, operations, out, err, terminal, input);
     return {code, out.str(), err.str()};
 }
 
 CliResult invoke(
     const std::vector<std::string>& args, const std::vector<Mail>& input_mails = mails) {
-    const MailServices services{
+    const MailOperations operations{
         [&](DataSource source, const InboxQuery& query) {
             expect(source == DataSource::demo, "sample query must use demo mode");
             return list_inbox(accounts, input_mails, query);
@@ -64,7 +64,7 @@ CliResult invoke(
     auto explicit_demo = args;
     if (!args.empty())
         explicit_demo.insert(explicit_demo.begin(), "--demo");
-    return invoke_with(explicit_demo, services);
+    return invoke_with(explicit_demo, operations);
 }
 
 bool contains(const std::string& text, std::string_view fragment) {
@@ -161,7 +161,15 @@ void test_id_order_and_full_subject() {
     expect_success(next);
     expect(contains(next.out, "完整主题") && !contains(next.out, "较早邮件"),
         "filter, sort, then page");
-    expect(result.out.find("\n2 ") < result.out.find("\n10 "), "IDs ascend independently of time");
+    expect(result.out.find("\n10 ") < result.out.find("\n2 "), "inbox defaults to newest first");
+    const auto filtered = invoke({"inbox", "--account", "school", "--limit", "1"}, unordered);
+    expect_success(filtered);
+    expect(contains(filtered.out, "完整主题") && !contains(filtered.out, "较早邮件"),
+        "account inbox orders by date before pagination");
+    const auto by_id = invoke({"inbox", "--sort", "id"}, unordered);
+    expect_success(by_id);
+    expect(by_id.out.find("\n2 ") < by_id.out.find("\n10 "),
+        "explicit IDs ascend independently of time");
     expect(std::count(result.out.begin(), result.out.end(), 'Q') == 123 &&
                contains(result.out, "完整主题"),
         "long subject must wrap without dropping any characters");
@@ -260,7 +268,7 @@ void test_account_option_requires_value() {
 }
 
 void test_validation_precedes_service_calls() {
-    const MailServices unused{
+    const MailOperations unused{
         [](DataSource, const InboxQuery&) -> Result<std::vector<InboxItem>> {
             throw std::runtime_error("unexpected list");
         },
@@ -308,7 +316,7 @@ void test_cache_and_terminal_display() {
     mail.parse_error = "bad\nparse";
     mail.historical = true;
     mail.attachments.push_back({controls, "application/octet-stream", 9});
-    const MailServices services{
+    const MailOperations operations{
         [&](DataSource source, const InboxQuery& query) -> Result<std::vector<InboxItem>> {
             expect(
                 source == DataSource::cache && query.account_id == "school", "cache list routing");
@@ -322,8 +330,8 @@ void test_cache_and_terminal_display() {
         },
         [](SyncOptions) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
     };
-    const auto list = invoke_with({"inbox", "--account", "school"}, services);
-    const auto detail = invoke_with({"show", "42"}, services);
+    const auto list = invoke_with({"inbox", "--account", "school"}, operations);
+    const auto detail = invoke_with({"show", "42"}, operations);
     for (const auto* result : {&list, &detail}) {
         expect_success(*result);
         expect(contains(result->out, "数据来源：缓存") && contains(result->out, "解析失败") &&
@@ -345,7 +353,7 @@ void test_narrow_and_styled_table() {
     const auto max_id = std::numeric_limits<MailId>::max();
     Mail mail{max_id, "school", std::string(180, 'x'), std::string(180, 'y'), "正文", 100};
     mail.historical = true;
-    const MailServices services{
+    const MailOperations operations{
         [&](DataSource, const InboxQuery&) -> Result<std::vector<InboxItem>> {
             return std::vector<InboxItem>{
                 {max_id,
@@ -361,7 +369,7 @@ void test_narrow_and_styled_table() {
         [&](DataSource, MailId) -> Result<Mail> { return mail; },
         [](SyncOptions) -> Result<SyncSummary> { throw std::runtime_error("unexpected sync"); }
     };
-    const auto narrow = invoke_with({"inbox"}, services, {84, false});
+    const auto narrow = invoke_with({"inbox"}, operations, {84, false});
     expect_success(narrow);
     expect(contains(narrow.out, "18446744073709551615") && contains(narrow.out, "历史邮件") &&
                contains(narrow.out, "…") && !contains(narrow.out, mail.sender) &&
@@ -385,30 +393,30 @@ void test_narrow_and_styled_table() {
         }
         expect(width <= 84, "narrow table fits within the available display columns");
     }
-    const auto very_narrow = invoke_with({"inbox"}, services, {40, false});
+    const auto very_narrow = invoke_with({"inbox"}, operations, {40, false});
     expect_success(very_narrow);
     expect(contains(very_narrow.out, "ID: 18446744073709551615") &&
                contains(very_narrow.out, "状态: 已解析 / 历史邮件"),
         "terminals too narrow for a table fall back to a readable record layout");
     expect(std::count(very_narrow.out.begin(), very_narrow.out.end(), 'y') == 180,
         "stacked layout preserves the whole subject");
-    const auto tiny = invoke_with({"inbox"}, services, {20, false});
+    const auto tiny = invoke_with({"inbox"}, operations, {20, false});
     expect_success(tiny);
     expect(contains(tiny.out, "ID:\n18446744073709551615\n") &&
                contains(tiny.out, "状态:\n已解析 / 历史邮件\n"),
         "fixed values keep all characters on their own line when labels cannot fit");
-    const auto detail = invoke_with({"show", "18446744073709551615"}, services, {84, false});
+    const auto detail = invoke_with({"show", "18446744073709551615"}, operations, {84, false});
     expect_success(detail);
     expect(contains(detail.out, mail.sender) && contains(detail.out, mail.subject),
         "detail retains full content regardless of terminal width");
-    const auto styled = invoke_with({"inbox"}, services, {120, true});
+    const auto styled = invoke_with({"inbox"}, operations, {120, true});
     expect_success(styled);
     expect(contains(styled.out, "\x1b[1;33m") && contains(styled.out, "\x1b[0m"),
         "interactive output styles table headers");
 }
 
 void test_sync_exit_codes() {
-    MailServices services;
+    MailOperations operations;
     const Error failure{
         ErrorCode::network_error, "Synthetic failure\x1b", "school", std::nullopt, "imap.fetch"
     };
@@ -420,12 +428,12 @@ void test_sync_exit_codes() {
         {{1, 0, 1, false, {item}}, 1}
     };
     for (const auto& [summary, code] : cases) {
-        services.sync = [&](SyncOptions options) {
+        operations.sync = [&](SyncOptions options) {
             const auto limit = options.history_limit;
             expect(limit == 0, "ordinary sync must not backfill history");
             return Result<SyncSummary>{summary};
         };
-        const auto result = invoke_with({"sync"}, services);
+        const auto result = invoke_with({"sync"}, operations);
         expect(result.code == code && contains(result.out, "新增") &&
                    contains(result.out, "成功") && contains(result.out, "失败"),
             "sync reports counts and maps the result to an exit code");
@@ -439,36 +447,36 @@ void test_sync_exit_codes() {
         if (summary.reindexed)
             expect(contains(result.out, "重新索引"), "range change is visible");
     }
-    services.sync = [&](SyncOptions) { return Result<SyncSummary>{std::unexpected(failure)}; };
-    expect_failure(invoke_with({"sync"}, services), 1);
+    operations.sync = [&](SyncOptions) { return Result<SyncSummary>{std::unexpected(failure)}; };
+    expect_failure(invoke_with({"sync"}, operations), 1);
 }
 
 void test_local_auth_failure_does_not_imply_pause() {
-    MailServices services;
-    services.sync = [](SyncOptions) -> Result<SyncSummary> {
+    MailOperations operations;
+    operations.sync = [](SyncOptions) -> Result<SyncSummary> {
         return std::unexpected(
             Error{ErrorCode::auth_error, "Local credential unavailable", {}, {}, "login"});
     };
-    const auto result = invoke_with({"sync"}, services);
+    const auto result = invoke_with({"sync"}, operations);
     expect_failure(result, 1);
     expect(contains(result.err, "auth_error") && !contains(result.err, "sync --retry"),
         "the CLI cannot infer a persisted pause from an authentication error");
 }
 
 void test_recovery_actions() {
-    MailServices services;
+    MailOperations operations;
     for (const auto& [action, hint] :
         {std::pair{RecoveryAction::login, "mail_assistant login"},
             std::pair{RecoveryAction::resume_sync, "sync --retry"},
             std::pair{RecoveryAction::retry_download, "sync --retry"},
             std::pair{RecoveryAction::reparse, "sync --reparse"}}) {
         const Error error{ErrorCode::auth_error, "Changed diagnostic", {}, {}, {}, action};
-        services.sync = [&](SyncOptions) -> Result<SyncSummary> {
+        operations.sync = [&](SyncOptions) -> Result<SyncSummary> {
             if (action == RecoveryAction::retry_download || action == RecoveryAction::reparse)
                 return SyncSummary{1, 0, 1, false, {{{"school", "INBOX", 77, 1}, error}}};
             return std::unexpected(error);
         };
-        const auto result = invoke_with({"sync"}, services);
+        const auto result = invoke_with({"sync"}, operations);
         expect(result.code == 1, "round and single-message failures should return 1");
         expect(contains(result.err, hint) && result.err.find(hint) == result.err.rfind(hint),
             "render each structured recovery hint exactly once, independently of diagnostic text");
@@ -479,43 +487,43 @@ void test_recovery_actions() {
 }
 
 void test_sync_history_options() {
-    MailServices services;
-    services.sync = [](SyncOptions options) {
+    MailOperations operations;
+    operations.sync = [](SyncOptions options) {
         const auto limit = options.history_limit;
         return Result<SyncSummary>{SyncSummary{limit == 42 ? 42U : 0U, 0, 0, false, {}}};
     };
-    const auto history = invoke_with({"sync", "--history", "42"}, services);
+    const auto history = invoke_with({"sync", "--history", "42"}, operations);
     expect_success(history);
     expect(contains(history.out, "新增 42 封"), "history requests the specified count");
-    services.sync = [](SyncOptions options) {
+    operations.sync = [](SyncOptions options) {
         const auto limit = options.history_limit;
         expect(limit == std::numeric_limits<std::size_t>::max(), "all requests unlimited history");
         return Result<SyncSummary>{SyncSummary{}};
     };
-    expect_success(invoke_with({"sync", "--all"}, services));
+    expect_success(invoke_with({"sync", "--all"}, operations));
 }
 
 void test_login_and_logout_arguments() {
-    MailServices services;
-    services.login_defaults = []() -> Result<Environment> {
+    MailOperations operations;
+    operations.login_defaults = []() -> Result<Environment> {
         throw std::runtime_error("unexpected login defaults");
     };
-    services.login = [](const Environment&, std::string_view) -> Status {
+    operations.login = [](const Environment&, std::string_view) -> Status {
         throw std::runtime_error("unexpected login");
     };
-    services.logout = []() -> Status { throw std::runtime_error("unexpected logout"); };
+    operations.logout = []() -> Status { throw std::runtime_error("unexpected logout"); };
     for (const auto& command : {"login", "logout"}) {
-        const auto help = invoke_with({command, "--help"}, services);
+        const auto help = invoke_with({command, "--help"}, operations);
         expect_success(help);
         expect(contains(help.out, "mail_assistant login [--advanced]") &&
                    contains(help.out, "mail_assistant logout"),
             "login and logout are documented");
-        expect_failure(invoke_with({"--demo", command}, services), 2);
-        expect_failure(invoke_with({command, "extra"}, services), 2);
+        expect_failure(invoke_with({"--demo", command}, operations), 2);
+        expect_failure(invoke_with({command, "extra"}, operations), 2);
     }
-    expect_failure(invoke_with({"logout", "--advanced"}, services), 2);
-    expect_failure(invoke_with({"login", "--advanced", "extra"}, services), 2);
-    const auto invalid = invoke_with({"login", "--password", "sample-secret"}, services);
+    expect_failure(invoke_with({"logout", "--advanced"}, operations), 2);
+    expect_failure(invoke_with({"login", "--advanced", "extra"}, operations), 2);
+    const auto invalid = invoke_with({"login", "--password", "sample-secret"}, operations);
     expect_failure(invalid, 2);
     expect(!contains(invalid.err, "sample-secret"), "bad arguments never echo password values");
 }
@@ -524,13 +532,13 @@ void test_login_defaults_and_no_secret_output() {
     Environment captured;
     const std::string secret = " sample-password ";
     int calls{};
-    MailServices services;
-    services.login_defaults = [] {
+    MailOperations operations;
+    operations.login_defaults = [] {
         return Result<Environment>{
             {{"HOME", "/test/home"}, {"MAILAI_PASSWORD_ENV", "LEGACY_PASSWORD_REFERENCE"}}
         };
     };
-    services.login = [&](const Environment& env, std::string_view password) -> Status {
+    operations.login = [&](const Environment& env, std::string_view password) -> Status {
         ++calls;
         captured = env;
         expect(password == secret, "password reaches service unchanged");
@@ -544,7 +552,7 @@ void test_login_defaults_and_no_secret_output() {
             return true;
         }
     };
-    auto result = invoke_with({"login"}, services, {}, input);
+    auto result = invoke_with({"login"}, operations, {}, input);
     expect(result.code == 0 && !result.out.empty() && calls == 1, "login succeeds once");
     expect(captured.at("MAILAI_EMAIL") == "student@bjtu.edu.cn" &&
                captured.at("MAILAI_IMAP_HOST") == "mail.bjtu.edu.cn" &&
@@ -565,7 +573,7 @@ void test_login_defaults_and_no_secret_output() {
         "login output never contains password");
 
     lines = std::istringstream("user@qq.com\n");
-    result = invoke_with({"login"}, services, {}, input);
+    result = invoke_with({"login"}, operations, {}, input);
     expect(result.code == 0 && captured.at("MAILAI_IMAP_HOST") == "imap.qq.com" &&
                captured.at("MAILAI_IMAP_TLS") == "implicit" &&
                captured.at("MAILAI_IMAP_PORT") == "993" &&
@@ -573,7 +581,7 @@ void test_login_defaults_and_no_secret_output() {
         "preset providers resolve host, port, and credential prompt automatically");
 
     lines = std::istringstream("user@example.test\nmail.example.test\n");
-    result = invoke_with({"login"}, services, {}, input);
+    result = invoke_with({"login"}, operations, {}, input);
     expect(result.code == 0 && captured.at("MAILAI_IMAP_HOST") == "mail.example.test" &&
                captured.at("MAILAI_IMAP_USER") == "user@example.test" &&
                captured.at("MAILAI_IMAP_TLS") == "implicit" &&
@@ -581,7 +589,7 @@ void test_login_defaults_and_no_secret_output() {
                contains(result.err, "IMAP 客户端密码或授权码: "),
         "unknown domain only asks for IMAP host in default login");
 
-    services.login_defaults = [] {
+    operations.login_defaults = [] {
         return Result<Environment>{
             {{"HOME", "/test/home"},
                 {"MAILAI_EMAIL", "user@example.test"},
@@ -592,7 +600,7 @@ void test_login_defaults_and_no_secret_output() {
         };
     };
     lines = std::istringstream("user@example.test\n\n\nstarttls\n\n~/chosen\n");
-    result = invoke_with({"login", "--advanced"}, services, {}, input);
+    result = invoke_with({"login", "--advanced"}, operations, {}, input);
     expect(result.code == 0 && captured.at("MAILAI_IMAP_HOST") == "mail.example.test" &&
                captured.at("MAILAI_IMAP_USER") == "other-user" &&
                captured.at("MAILAI_IMAP_TLS") == "starttls" &&
@@ -602,13 +610,46 @@ void test_login_defaults_and_no_secret_output() {
         "advanced login accepts remembered settings without echoing saved email");
 }
 
+void test_named_login_configures_selected_mailbox() {
+    MailOperations operations;
+    operations.accounts.defaults = [](const AccountId& id) -> Result<Environment> {
+        expect(id == "qq", "load only the selected account defaults");
+        return Environment{
+            {"HOME", "/test/home"},
+            {"MAILAI_EMAIL", "old@qq.com"},
+            {"MAILAI_DATA_DIR", "/test/shared"}
+        };
+    };
+    Environment saved;
+    operations.login = [&](const Environment& settings, std::string_view) -> Status {
+        saved = settings;
+        return {};
+    };
+    const cli::LoginInput input{
+        [](std::string& line) {
+            line = "new@qq.com";
+            return true;
+        },
+        [](std::string& password) {
+            password = "fixture";
+            return true;
+        }
+    };
+    const auto result = invoke_with({"login", "--account", "qq"}, operations, {}, input);
+    expect(result.code == 0 && contains(result.err, "授权码") && !contains(result.err, "fixture"),
+        "interactive named login prompts on stderr without exposing the password");
+    expect(saved.at("MAILAI_ACCOUNT_ID") == "qq" && saved.at("MAILAI_IMAP_HOST") == "imap.qq.com" &&
+               saved.at("MAILAI_DATA_DIR") == "/test/shared",
+        "a new email address cannot drop an explicitly selected account or its cache");
+}
+
 void test_login_cancellation_and_failure() {
     int calls{};
     int password_reads{};
     const std::string secret = "test-login-password";
-    MailServices services;
-    services.login_defaults = [] { return Result<Environment>{{{"HOME", "/test/home"}}}; };
-    services.login = [&](const Environment&, std::string_view) -> Status {
+    MailOperations operations;
+    operations.login_defaults = [] { return Result<Environment>{{{"HOME", "/test/home"}}}; };
+    operations.login = [&](const Environment&, std::string_view) -> Status {
         ++calls;
         return std::unexpected(
             Error{ErrorCode::auth_error, "Invalid password: " + secret, {}, {}, "imap.connect"});
@@ -621,27 +662,27 @@ void test_login_cancellation_and_failure() {
             return false;
         }
     };
-    expect_failure(invoke_with({"login"}, services), 1);
-    expect_failure(invoke_with({"login"}, services, {}, input), 1);
+    expect_failure(invoke_with({"login"}, operations), 1);
+    expect_failure(invoke_with({"login"}, operations, {}, input), 1);
     expect(calls == 0 && password_reads == 1, "cancelled password does not call login service");
 
     lines = std::istringstream("");
-    expect_failure(invoke_with({"login"}, services, {}, input), 1);
+    expect_failure(invoke_with({"login"}, operations, {}, input), 1);
     expect(calls == 0 && password_reads == 1, "cancelled input never asks for password");
 
     lines = std::istringstream("user@example.test\n\n");
-    expect_failure(invoke_with({"login"}, services, {}, input), 1);
+    expect_failure(invoke_with({"login"}, operations, {}, input), 1);
     expect(calls == 0 && password_reads == 1,
         "unknown provider cannot silently supply a guessed host");
 
     lines = std::istringstream("user@example.test\nimap://mail.example.test\n");
-    const auto invalid_host = invoke_with({"login"}, services, {}, input);
+    const auto invalid_host = invoke_with({"login"}, operations, {}, input);
     expect_failure(invalid_host, 1);
     expect(calls == 0 && password_reads == 1,
         "a server URL is rejected before prompting for a password");
 
     lines = std::istringstream("user@example.test\nmail.example.test\n\n\n65536\n\n");
-    expect_failure(invoke_with({"login", "--advanced"}, services, {}, input), 1);
+    expect_failure(invoke_with({"login", "--advanced"}, operations, {}, input), 1);
     expect(calls == 0 && password_reads == 1, "invalid port rejected before password prompt");
 
     lines = std::istringstream("user@example.test\nmail.example.test\n");
@@ -649,26 +690,26 @@ void test_login_cancellation_and_failure() {
         password = secret;
         return true;
     };
-    const auto result = invoke_with({"login"}, services, {}, input);
+    const auto result = invoke_with({"login"}, operations, {}, input);
     expect_failure(result, 1);
     expect(calls == 1 && contains(result.err, "auth_error") && !contains(result.err, secret),
         "login failure preserves error classification but never exposes password");
 }
 
 void test_logout() {
-    MailServices services;
+    MailOperations operations;
     int calls{};
-    services.logout = [&]() -> Status {
+    operations.logout = [&]() -> Status {
         ++calls;
         return {};
     };
-    const auto result = invoke_with({"logout"}, services);
+    const auto result = invoke_with({"logout"}, operations);
     expect_success(result);
     expect(calls == 1 && contains(result.out, "缓存"), "logout reports cached mail is retained");
-    services.logout = []() -> Status {
+    operations.logout = []() -> Status {
         return std::unexpected(Error{ErrorCode::storage_error, "Logout failed", {}, {}});
     };
-    expect_failure(invoke_with({"logout"}, services), 1);
+    expect_failure(invoke_with({"logout"}, operations), 1);
 }
 
 }  // namespace
@@ -694,6 +735,7 @@ int main() {
         test_sync_history_options();
         test_login_and_logout_arguments();
         test_login_defaults_and_no_secret_output();
+        test_named_login_configures_selected_mailbox();
         test_login_cancellation_and_failure();
         test_logout();
 

@@ -6,6 +6,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "mailai/sync_types.h"
 
@@ -15,11 +17,24 @@ namespace mailai::imap_detail {
 Result<MailboxSnapshot> parse_mailbox_snapshot(
     std::string_view response, const AccountId& account_id, std::uint32_t inherited_validity = 0);
 
+// 仅在选择邮箱时未获得可靠计数的情况下查询。
+inline constexpr char inbox_status_command[] = "STATUS INBOX (MESSAGES UIDVALIDITY)";
+Result<MailboxSnapshot> parse_inbox_status(std::string_view response, const AccountId& account_id);
+
 using Search = std::function<Result<MailboxSnapshot>(const std::string&)>;
 
-// 查询序号仅用于划定最近的邮件范围，返回值始终使用服务器 UID。
-Result<MailboxSnapshot> discover_uids(
-    const DiscoveryRequest& request, const AccountId& account_id, const Search& search);
+using Arrival = std::pair<std::int64_t, std::uint32_t>;
+using FetchDates = std::function<Result<std::vector<Arrival>>(const std::string&, std::uint32_t)>;
+Result<std::vector<Arrival>> parse_arrivals(std::string_view response,
+    const AccountId& account_id,
+    std::uint32_t inherited_validity,
+    std::uint32_t expected_validity);
+
+// 查询序号仅用于划定范围，返回值始终使用服务器 UID。
+Result<MailboxSnapshot> discover_uids(const DiscoveryRequest& request,
+    const AccountId& account_id,
+    const Search& search,
+    const FetchDates& dates = {});
 
 // 将不含外层引号的 INTERNALDATE 转换为 UTC 时间戳（秒）。
 Result<std::int64_t> parse_internal_date(std::string_view date, const AccountId& account_id);

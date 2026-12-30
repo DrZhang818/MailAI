@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 
+#include "imap_recent.h"
 #include "mailai/error_message.h"
 #include "message_limits.h"
 
@@ -448,7 +449,13 @@ Result<std::int64_t> parse_internal_date(std::string_view date, const AccountId&
         });
     };
 
-    // 1. 检查 INTERNALDATE 的固定格式：DD-Mon-YYYY HH:MM:SS +HHMM。
+    // 1. 部分服务器会省略个位日期前面的空格，只补齐这一种格式。
+    std::array<char, 26> padded{};
+    if (date.size() == padded.size() - 1 && date[1] == '-') {
+        padded[0] = ' ';
+        std::ranges::copy(date, padded.begin() + 1);
+        date = std::string_view{padded.data(), padded.size()};
+    }
     if (date.size() != 26 || date[2] != '-' || date[6] != '-' || date[11] != ' ' ||
         date[14] != ':' || date[17] != ':' || date[20] != ' ' ||
         (date[21] != '+' && date[21] != '-')) {
@@ -547,7 +554,7 @@ Result<MailboxSnapshot> parse_mailbox_snapshot(
         } else if (tag == "*" && ascii_iequal(take_word(line), "EXISTS")) {
             snapshot.exists = parse_u32(kind);
             if (!snapshot.exists)
-                return fail(errors::missing_exists);
+                return fail(errors::invalid_exists);
         }
     }
 
@@ -567,8 +574,90 @@ Result<MailboxSnapshot> parse_mailbox_snapshot(
     return snapshot;
 }
 
-Result<MailboxSnapshot> discover_uids(
-    const DiscoveryRequest& request, const AccountId& account_id, const Search& search) {
+Result<MailboxSnapshot> parse_inbox_status(std::string_view response, const AccountId& account_id) {
+    auto invalid = [&]() {
+        return std::unexpected(Error{
+            ErrorCode::protocol_error,
+            errors::invalid_inbox_status,
+            account_id,
+            {},
+            errors::snapshot_stage
+        });
+    };
+    MailboxSnapshot status{};
+    while (!response.empty()) {
+        const auto end = response.find('\n');
+        auto line = strip_line_end(response.substr(0, end));
+        response = end == std::string_view::npos ? std::string_view{} : response.substr(end + 1);
+        if (take_word(line) != "*" || !ascii_iequal(take_word(line), "STATUS"))
+            continue;
+        const auto name = take_word(line);
+        if (!ascii_iequal(name, "INBOX") && !ascii_iequal(name, "\"INBOX\""))
+            continue;
+        line = trim_left(line);
+        if (!line.starts_with('(') || !line.ends_with(')') || status.exists)
+            return invalid();
+        line = line.substr(1, line.size() - 2);
+        for (auto key = take_word(line); !key.empty(); key = take_word(line)) {
+            const auto value = parse_u32(take_word(line));
+            if (!value)
+                return invalid();
+            if (ascii_iequal(key, "MESSAGES") && !status.exists)
+                status.exists = *value;
+            else if (ascii_iequal(key, "UIDVALIDITY") && *value && !status.uid_validity)
+                status.uid_validity = *value;
+            else
+                return invalid();
+        }
+        if (!status.exists || !status.uid_validity)
+            return invalid();
+    }
+    if (!status.exists)
+        return invalid();
+    return status;
+}
+
+Result<std::vector<Arrival>> parse_arrivals(std::string_view response,
+    const AccountId& account_id,
+    std::uint32_t inherited_validity,
+    std::uint32_t expected_validity) {
+    auto fail = [&](const char* message) {
+        return std::unexpected(
+            Error{ErrorCode::protocol_error, message, account_id, {}, errors::snapshot_stage});
+    };
+    std::vector<Arrival> dates;
+    auto validity = inherited_validity;
+    while (const auto line = take_response_line(response)) {
+        auto rest = *line;
+        const auto tag = take_word(rest);
+        if (!tag.empty() && tag != "+" && ascii_iequal(take_word(rest), "OK")) {
+            if (const auto* error = update_uid_validity(rest, validity))
+                return fail(error);
+        }
+        const auto list = fetch_list(*line);
+        if (!list)
+            continue;
+        FetchFields fields;
+        if (read_fetch_fields(*list, fields) != FetchListEnd::closed)
+            return fail(errors::invalid_fetch_response);
+        if (!fields.date)
+            continue;
+        if (!fields.uid)
+            return fail(errors::invalid_fetch_response);
+        auto date = parse_internal_date(*fields.date, account_id);
+        if (!date)
+            return fail(errors::invalid_internal_date);
+        dates.emplace_back(*date, *fields.uid);
+    }
+    if (!validity || validity != expected_validity)
+        return fail(errors::uid_validity_changed);
+    return dates;
+}
+
+Result<MailboxSnapshot> discover_uids(const DiscoveryRequest& request,
+    const AccountId& account_id,
+    const Search& search,
+    const FetchDates& dates) {
     if (!request.initial_limit || !search)
         return std::unexpected(Error{
             ErrorCode::invalid_argument,
@@ -582,18 +671,6 @@ Result<MailboxSnapshot> discover_uids(
     auto latest = search("UID SEARCH UID *");
     if (!latest)
         return latest;
-    if (!latest->exists || latest->uids.size() != (*latest->exists == 0 ? 0U : 1U))
-        return std::unexpected(Error{
-            ErrorCode::protocol_error,
-            errors::missing_exists,
-            account_id,
-            {},
-            errors::snapshot_stage
-        });
-    const std::size_t count = *latest->exists;
-    if (!count)
-        return latest;
-
     auto follow = [&](const std::string& command) -> Result<MailboxSnapshot> {
         auto page = search(command);
         if (!page)
@@ -608,19 +685,66 @@ Result<MailboxSnapshot> discover_uids(
             });
         return page;
     };
-    if (request.previous.uid_validity != latest->uid_validity) {
-        if (count == 1)
-            return latest;
-        const auto recent = std::min(request.initial_limit, count);
-        const auto older = std::min(request.history_limit, count - recent);
-        return follow("UID SEARCH " + std::to_string(count - recent - older + 1) + ":*");
+    auto inconsistent = [&]() {
+        return std::unexpected(Error{
+            ErrorCode::protocol_error,
+            errors::inconsistent_search,
+            account_id,
+            {},
+            errors::snapshot_stage
+        });
+    };
+    // 缺少计数或零计数与查询冲突时，单独核对 INBOX，不能把未知当作空邮箱。
+    if (!latest->exists || (*latest->exists == 0 && !latest->uids.empty())) {
+        auto status = follow(inbox_status_command);
+        if (!status)
+            return status;
+        if (!status->exists || (*status->exists == 0 && !latest->uids.empty()))
+            return inconsistent();
+        latest->exists = status->exists;
     }
+    const std::size_t count = *latest->exists;
+    if (!count)
+        return latest;
+
+    const bool initial = request.previous.uid_validity != latest->uid_validity;
+    const bool numeric = latest->uids.size() != 1;
+    const bool by_date = numeric && dates && count > request.initial_limit &&
+                         request.history_limit < count - request.initial_limit;
+    // 部分服务器对 UID * 返回空集或多个 UID。用具体序号查最近一页或最后一封，
+    // 不将邮件序号当成 UID，也不扫描整个收件箱。
+    if (latest->uids.size() != 1 || (initial && count > 1)) {
+        const auto recent = initial && !by_date ? std::min(request.initial_limit, count) : 1U;
+        const auto older =
+            initial && !by_date ? std::min(request.history_limit, count - recent) : 0U;
+        const auto width = recent + older;
+        const auto end = latest->uids.size() == 1 ? "*" : std::to_string(count);
+        auto page = follow("UID SEARCH " + std::to_string(count - width + 1) + ":" + end);
+        if (!page)
+            return page;
+        if (page->uids.empty() || (end != "*" && page->uids.size() != width))
+            return inconsistent();
+        latest->uids = std::move(page->uids);
+        if (page->exists)
+            latest->exists = page->exists;
+    }
+    if (by_date) {
+        auto ordered = recent_by_arrival(request, account_id, *latest, follow, dates);
+        if (!ordered)
+            return std::unexpected(ordered.error());
+        latest->arrival_uids = std::move(*ordered);
+    }
+    if (initial)
+        return latest;
 
     // 只有最高 UID 超过水位才查询增量。即使水位为 UINT32_MAX 也不会溢出。
     const auto cursor = request.previous.last_discovered_uid;
-    MailboxSnapshot result{latest->uid_validity, {}, latest->exists};
+    MailboxSnapshot result{
+        latest->uid_validity, {}, latest->exists, std::move(latest->arrival_uids)
+    };
     if (latest->uids.back() > cursor) {
-        auto page = follow("UID SEARCH UID " + std::to_string(cursor + 1) + ":4294967295");
+        const auto upper = numeric ? std::to_string(latest->uids.back()) : "4294967295";
+        auto page = follow("UID SEARCH UID " + std::to_string(cursor + 1) + ":" + upper);
         if (!page)
             return page;
         result.uids = std::move(page->uids);
@@ -631,7 +755,7 @@ Result<MailboxSnapshot> discover_uids(
 
     // 历史序号区间位于所有新邮件之前。多取至多本地已知数量，覆盖稀疏 UID
     // 以及不占名额的已保存、待处理和已停止任务，最终名额由存储层判定。
-    if (!request.history_limit || !cursor || result.uids.size() >= *result.exists)
+    if (by_date || !request.history_limit || !cursor || result.uids.size() >= *result.exists)
         return result;
     const auto end = *result.exists - result.uids.size();
     const auto wanted = std::min(end, request.history_limit);

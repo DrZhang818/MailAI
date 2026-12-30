@@ -26,7 +26,9 @@ namespace {
 namespace fs = std::filesystem;
 namespace message = error_message::profile;
 
-constexpr char kProfileFilename[] = "login.conf";
+std::string filename(std::string_view slot) {
+    return slot.empty() ? "login.conf" : "account-" + std::string{slot} + ".conf";
+}
 constexpr std::size_t kMaxProfileBytes = 64 * 1024;
 
 Error profile_error(const char* detail) {
@@ -34,7 +36,8 @@ Error profile_error(const char* detail) {
 }
 
 bool allowed_field(std::string_view field) {
-    return std::ranges::find(settings::profile_fields, field) != settings::profile_fields.end();
+    return field == "MAILAI_PAUSED" || field == "MAILAI_LOGIN_MODE" ||
+           std::ranges::find(settings::profile_fields, field) != settings::profile_fields.end();
 }
 
 using secure_fs::UniqueFd;
@@ -79,9 +82,9 @@ Result<FileDescriptor> open_profile_directory(const Environment& env, bool creat
 }
 
 // 所有文件操作通过已经检查过的目录描述符完成，避免再次跟随目录路径。
-Result<bool> profile_exists(int directory_fd) {
+Result<bool> profile_exists(int directory_fd, const std::string& file) {
     struct stat info{};
-    if (::fstatat(directory_fd, kProfileFilename, &info, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (::fstatat(directory_fd, file.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) {
         if (secure_file(info))
             return true;
     } else if (errno == ENOENT) {
@@ -90,8 +93,8 @@ Result<bool> profile_exists(int directory_fd) {
     return std::unexpected(profile_error(message::file_unsafe));
 }
 
-Result<std::string> read_profile(int directory_fd) {
-    auto fd = secure_fs::open_at(directory_fd, kProfileFilename, O_RDONLY | O_NONBLOCK);
+Result<std::string> read_profile(int directory_fd, const std::string& file) {
+    auto fd = secure_fs::open_at(directory_fd, file.c_str(), O_RDONLY | O_NONBLOCK);
     if (!fd)
         return std::unexpected(profile_error(message::file_unsafe));
     const auto info = secure_fs::stat_fd(fd->get());
@@ -121,6 +124,12 @@ Result<std::string> read_profile(int directory_fd) {
 }
 
 Status validate_profile(const Environment& profile) {
+    if (const auto mode = profile.find("MAILAI_LOGIN_MODE");
+        mode != profile.end() && mode->second != "environment" && mode->second != "signed_out")
+        return std::unexpected(profile_error(message::malformed));
+    if (const auto paused = profile.find("MAILAI_PAUSED");
+        paused != profile.end() && paused->second != "1")
+        return std::unexpected(profile_error(message::malformed));
     const auto data_dir = profile.find("MAILAI_DATA_DIR");
     if (data_dir == profile.end() || !fs::path(data_dir->second).is_absolute()) {
         return std::unexpected(profile_error(message::absolute_data_dir_failed));
@@ -200,18 +209,6 @@ Result<std::string> serialize_profile(const Environment& env, const Environment&
     return contents;
 }
 
-bool write_all(int fd, std::string_view contents) {
-    while (!contents.empty()) {
-        const auto written = ::write(fd, contents.data(), contents.size());
-        if (written < 0 && errno == EINTR)
-            continue;
-        if (written <= 0)
-            return false;
-        contents.remove_prefix(static_cast<std::size_t>(written));
-    }
-    return true;
-}
-
 class TemporaryProfile {
 public:
     TemporaryProfile(int directory_fd, const std::string& name) noexcept
@@ -238,7 +235,7 @@ std::string temporary_name() {
     return ".login.conf.tmp." + std::to_string(generator()) + "." + std::to_string(generator());
 }
 
-Status write_profile(int directory_fd, const std::string& contents) {
+Status write_profile(int directory_fd, const std::string& file, const std::string& contents) {
     for (int attempt = 0; attempt < 16; ++attempt) {
         std::string name;
         try {
@@ -254,12 +251,12 @@ Status write_profile(int directory_fd, const std::string& contents) {
         }
 
         TemporaryProfile temporary(directory_fd, name);
-        if (::fchmod(fd->get(), 0600) != 0 || !write_all(fd->get(), contents) ||
+        if (::fchmod(fd->get(), 0600) != 0 || !secure_fs::write_all(fd->get(), contents) ||
             ::fsync(fd->get()) != 0 || fd->close() != 0) {
             break;
         }
         // 临时文件完整写入后再替换，失败时旧配置保持不变。
-        if (::renameat(directory_fd, name.c_str(), directory_fd, kProfileFilename) != 0)
+        if (::renameat(directory_fd, name.c_str(), directory_fd, file.c_str()) != 0)
             break;
         temporary.release();
         // 新配置已经生效，目录落盘失败只报告脱敏诊断，避免调用方回滚其对应的凭据。
@@ -300,29 +297,73 @@ Status ensure_login_profile_dir(const Environment& env) {
     return {};
 }
 
-Result<std::optional<Environment>> load_login_profile(const Environment& env) {
+bool valid_account_id(std::string_view id) {
+    return !id.empty() && id.size() <= 64 && id != "all" &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == id.npos;
+}
+
+Result<std::vector<AccountId>> additional_profile_ids(const Environment& env) {
+    auto directory = open_profile_directory(env, false);
+    if (!directory)
+        return std::unexpected(directory.error());
+    std::vector<AccountId> ids;
+    if (!*directory)
+        return ids;
+    std::error_code ec;
+    const auto base = resolve_login_profile_dir(env);
+    if (!base)
+        return std::unexpected(base.error());
+    fs::directory_iterator it(*base, ec);
+    for (; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (!name.starts_with("account-") || !name.ends_with(".conf"))
+            continue;
+        auto id = name.substr(8, name.size() - 13);
+        if (!valid_account_id(id))
+            return std::unexpected(profile_error(message::malformed));
+        ids.push_back(std::move(id));
+    }
+    if (ec)
+        return std::unexpected(profile_error(message::read_failed));
+    std::ranges::sort(ids);
+    return ids;
+}
+
+Result<std::optional<Environment>> load_login_profile(
+    const Environment& env, std::string_view slot) {
+    if (!slot.empty() && !valid_account_id(slot))
+        return std::unexpected(profile_error(message::invalid_value));
+    const auto file = filename(slot);
     const auto directory = open_profile_directory(env, false);
     if (!directory)
         return std::unexpected(directory.error());
     if (directory->get() < 0)
         return std::optional<Environment>{};
 
-    const auto exists = profile_exists(directory->get());
+    const auto exists = profile_exists(directory->get(), file);
     if (!exists)
         return std::unexpected(exists.error());
     if (!*exists)
         return std::optional<Environment>{};
 
-    const auto contents = read_profile(directory->get());
+    const auto contents = read_profile(directory->get(), file);
     if (!contents)
         return std::unexpected(contents.error());
     auto profile = parse_profile(*contents);
     if (!profile)
         return std::unexpected(profile.error());
+    if (!slot.empty() &&
+        (!profile->contains("MAILAI_ACCOUNT_ID") || profile->at("MAILAI_ACCOUNT_ID") != slot))
+        return std::unexpected(profile_error(message::malformed));
     return std::optional<Environment>{std::move(*profile)};
 }
 
-Status save_login_profile(const Environment& env, const Environment& profile) {
+Status save_login_profile(
+    const Environment& env, const Environment& profile, std::string_view slot) {
+    if (!slot.empty() && (!valid_account_id(slot) || !profile.contains("MAILAI_ACCOUNT_ID") ||
+                             profile.at("MAILAI_ACCOUNT_ID") != slot))
+        return std::unexpected(profile_error(message::invalid_value));
+    const auto file = filename(slot);
     const auto contents = serialize_profile(env, profile);
     if (!contents)
         return std::unexpected(contents.error());
@@ -330,10 +371,10 @@ Status save_login_profile(const Environment& env, const Environment& profile) {
     const auto directory = open_profile_directory(env, true);
     if (!directory)
         return std::unexpected(directory.error());
-    const auto exists = profile_exists(directory->get());
+    const auto exists = profile_exists(directory->get(), file);
     if (!exists)
         return std::unexpected(exists.error());
-    return write_profile(directory->get(), *contents);
+    return write_profile(directory->get(), file, *contents);
 }
 
 }  // namespace mailai

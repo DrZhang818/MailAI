@@ -1,10 +1,11 @@
-#include "mailai/store.h"
-
 #include <array>
 #include <chrono>
 #include <iostream>
 #include <limits>
 
+#include "mailai/account_store.h"
+#include "mailai/mail_read_store.h"
+#include "mailai/sqlite_database.h"
 #include "store/schema.h"
 #include "store/sqlite_utils.h"
 #include "store_test_support.h"
@@ -21,13 +22,13 @@ ImapSettings settings() {
     result.credential_env = "TEST_PASSWORD_REF";
     return result;
 }
-void expect_storage_error(const Result<SqliteStore>& result) {
+void expect_storage_error(const Result<SqliteDatabase>& result) {
     expect(!result, "opening an incompatible database should fail");
     expect(result.error().code == ErrorCode::storage_error, "rejection should be a storage error");
     expect(!result.error().message.empty(), "rejection should contain a diagnostic");
 }
 void initialize(const std::filesystem::path& path) {
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value(),
         "version 2 should initialize");
 }
 
@@ -35,10 +36,12 @@ void test_initialize_and_reopen() {
     TempDirectory directory;
     const auto path = directory.path() / "邮件.sqlite3";
     {
-        auto store = SqliteStore::open(path, OpenMode::read_write_create);
-        expect(store.has_value(), "a new database should initialize");
-        expect(store->ensure_account({"school", "学校邮箱", "student@example.invalid"}, settings())
-                   .has_value(),
+        auto database = SqliteDatabase::open(path, OpenMode::read_write_create);
+        expect(database.has_value(), "a new database should initialize");
+        AccountStore accounts{*database};
+        expect(
+            accounts.ensure_account({"school", "学校邮箱", "student@example.invalid"}, settings())
+                .has_value(),
             "new schema should support account writes");
     }
     Database db(path, SQLITE_OPEN_READONLY);
@@ -56,7 +59,7 @@ void test_initialize_and_reopen() {
         "both inbox indexes should exist");
     const auto before = db.catalog();
     for (auto mode : modes)
-        expect(SqliteStore::open(path, mode).has_value(),
+        expect(SqliteDatabase::open(path, mode).has_value(),
             "valid version 2 should reopen in both modes");
     expect(db.catalog() == before && db.integer("SELECT count(*) FROM accounts") == 1,
         "reopen should preserve schema and accounts");
@@ -95,9 +98,10 @@ void test_known_account_layouts_reopen() {
         const auto before = db.catalog();
         const auto accounts = db.rows("SELECT * FROM accounts");
         for (auto mode : modes) {
-            auto store = SqliteStore::open(path, mode);
-            expect(store.has_value(), "both shipped account layouts should reopen");
-            expect(store->list(InboxQuery{AccountId{"school"}}).has_value(),
+            auto database = SqliteDatabase::open(path, mode);
+            expect(database.has_value(), "both shipped account layouts should reopen");
+            MailReadStore mails{*database};
+            expect(mails.list(InboxQuery{AccountId{"school"}}).has_value(),
                 "the reopened store should recognize the saved account");
             expect(db.catalog() == before && db.rows("SELECT * FROM accounts") == accounts &&
                        db.integer("PRAGMA user_version") == 2,
@@ -109,13 +113,13 @@ void test_known_account_layouts_reopen() {
 void test_empty_and_missing_paths() {
     TempDirectory directory;
     const auto path = directory.path() / "empty.sqlite3";
-    expect_storage_error(SqliteStore::open(path, OpenMode::read_only));
+    expect_storage_error(SqliteDatabase::open(path, OpenMode::read_only));
     expect(!std::filesystem::exists(path), "read-only missing file must not be created");
     {
         Database empty(path);
         empty.execute("PRAGMA user_version=0");
     }
-    expect_storage_error(SqliteStore::open(path, OpenMode::read_only));
+    expect_storage_error(SqliteDatabase::open(path, OpenMode::read_only));
     {
         Database empty(path, SQLITE_OPEN_READONLY);
         expect(empty.catalog().empty() && empty.integer("PRAGMA user_version") == 0,
@@ -125,7 +129,7 @@ void test_empty_and_missing_paths() {
     Database db(path);
     expect(db.integer("PRAGMA user_version") == 2, "empty file should initialize version 2");
     const auto missing = directory.path() / "missing" / "db.sqlite3";
-    expect_storage_error(SqliteStore::open(missing, OpenMode::read_write_create));
+    expect_storage_error(SqliteDatabase::open(missing, OpenMode::read_write_create));
     expect(!std::filesystem::exists(missing.parent_path()),
         "store must not create parent directories");
 }
@@ -143,7 +147,7 @@ void test_unversioned_account_database_is_preserved() {
     const auto original = db.rows("SELECT * FROM accounts");
     const auto before = db.catalog();
     for (auto mode : modes) {
-        expect_storage_error(SqliteStore::open(path, mode));
+        expect_storage_error(SqliteDatabase::open(path, mode));
         expect(db.catalog() == before && db.integer("PRAGMA user_version") == 0,
             "nonempty unversioned database must retain its schema and version");
         expect(db.rows("SELECT * FROM accounts") == original,
@@ -162,7 +166,7 @@ void test_unsupported_versions() {
                 "PRAGMA user_version=" +
                 std::to_string(version));
             const auto before = db.catalog();
-            expect_storage_error(SqliteStore::open(path, mode));
+            expect_storage_error(SqliteDatabase::open(path, mode));
             expect(db.integer("PRAGMA user_version") == version && db.catalog() == before,
                 "version rejection should retain version and schema");
             expect(db.text("SELECT value FROM sentinel") == "keep me",
@@ -186,7 +190,7 @@ void test_unversioned_schema_variants() {
             Database db(path);
             db.execute(sql);
             const auto before = db.catalog();
-            expect_storage_error(SqliteStore::open(path, mode));
+            expect_storage_error(SqliteDatabase::open(path, mode));
             expect(db.catalog() == before && db.integer("PRAGMA user_version") == 0,
                 "nonempty unversioned schema must not be initialized");
             expect(db.text("SELECT value FROM sentinel") == "keep me",
@@ -205,7 +209,7 @@ void test_unversioned_complete_database_is_preserved() {
     const auto before = db.catalog();
     const auto accounts = db.rows("SELECT * FROM accounts");
     for (auto mode : modes) {
-        expect_storage_error(SqliteStore::open(path, mode));
+        expect_storage_error(SqliteDatabase::open(path, mode));
         expect(db.catalog() == before && db.integer("PRAGMA user_version") == 0,
             "complete but unversioned schema must not be adopted");
         expect(db.rows("SELECT * FROM accounts") == accounts,
@@ -219,7 +223,7 @@ void test_version_one_without_schema_is_rejected() {
     Database db(path);
     db.execute("PRAGMA user_version=1");
     for (auto mode : modes) {
-        expect_storage_error(SqliteStore::open(path, mode));
+        expect_storage_error(SqliteDatabase::open(path, mode));
         expect(db.catalog().empty() && db.integer("PRAGMA user_version") == 1,
             "empty version 1 must not be reinitialized");
     }
@@ -257,7 +261,7 @@ void test_current_definition_variants() {
             db.execute("DROP TABLE accounts;");
             db.execute(sql);
             const auto before = db.catalog();
-            expect_storage_error(SqliteStore::open(path, mode));
+            expect_storage_error(SqliteDatabase::open(path, mode));
             expect(db.catalog() == before && db.integer("PRAGMA user_version") == 2,
                 "incompatible version 2 definition must not be repaired");
         }
@@ -282,7 +286,7 @@ void test_current_catalog_variants() {
             db.execute(mutation);
             const auto before = db.catalog();
             const auto accounts = db.rows("SELECT * FROM accounts");
-            expect_storage_error(SqliteStore::open(path, mode));
+            expect_storage_error(SqliteDatabase::open(path, mode));
             expect(db.catalog() == before && db.rows("SELECT * FROM accounts") == accounts,
                 "rejected version 2 must not be repaired or lose data");
             expect(db.integer("PRAGMA user_version") == 2, "rejected version 2 must retain marker");
@@ -299,7 +303,7 @@ void test_non_database_file() {
         output << original;
     }
     for (auto mode : modes) {
-        expect_storage_error(SqliteStore::open(path, mode));
+        expect_storage_error(SqliteDatabase::open(path, mode));
         expect(read_file(path) == original, "non-database file bytes must be preserved");
     }
 }
@@ -307,14 +311,15 @@ void test_non_database_file() {
 void test_account_save_and_identity_protection() {
     TempDirectory directory;
     const auto path = directory.path() / "account.sqlite3";
-    auto store = SqliteStore::open(path, OpenMode::read_write_create);
-    expect(store.has_value(), "account store should open");
+    auto database = SqliteDatabase::open(path, OpenMode::read_write_create);
+    expect(database.has_value(), "account store should open");
+    AccountStore accounts{*database};
     Account account{"school", "学校邮箱", "student@example.invalid"};
     const auto imap = settings();
-    expect(store->ensure_account(account, imap).has_value(), "account should save");
-    expect(store->ensure_account(account, imap).has_value(), "repeated account should save");
+    expect(accounts.ensure_account(account, imap).has_value(), "account should save");
+    expect(accounts.ensure_account(account, imap).has_value(), "repeated account should save");
     account.display_name = "Student's 学校邮箱";
-    expect(store->ensure_account(account, imap).has_value(), "display name should update");
+    expect(accounts.ensure_account(account, imap).has_value(), "display name should update");
     for (int change = 0; change < 3; ++change) {
         auto other = imap;
         if (change == 0)
@@ -323,13 +328,13 @@ void test_account_save_and_identity_protection() {
             other.port = 143;
         if (change == 2)
             other.username = "another";
-        auto result = store->ensure_account(account, other);
+        auto result = accounts.ensure_account(account, other);
         expect(!result && result.error().code == ErrorCode::config_error,
             "identity changes should be rejected");
     }
     auto invalid_reference = imap;
     invalid_reference.credential_env = "TEST_REF=fixture-only-value";
-    const auto rejected = store->ensure_account(account, invalid_reference);
+    const auto rejected = accounts.ensure_account(account, invalid_reference);
     expect(!rejected && rejected.error().code == ErrorCode::config_error &&
                rejected.error().message.find("fixture-only-value") == std::string::npos,
         "storage must reject a credential assignment without revealing it");
@@ -342,9 +347,10 @@ void test_account_save_and_identity_protection() {
         "rejected changes must retain identity");
     expect(db.text("SELECT credential_env FROM accounts") == "TEST_PASSWORD_REF",
         "only credential reference should persist");
-    auto readonly = SqliteStore::open(path, OpenMode::read_only);
+    auto readonly = SqliteDatabase::open(path, OpenMode::read_only);
     expect(readonly.has_value(), "valid database should open read-only");
-    expect(!readonly->ensure_account(account, imap), "read-only storage must reject writes");
+    expect(!AccountStore{*readonly}.ensure_account(account, imap),
+        "read-only storage must reject writes");
 }
 
 struct Denial {
@@ -420,7 +426,7 @@ void test_connection_configuration_and_wal_failure() {
     expect(
         db.integer("PRAGMA user_version") == 2 && db.integer("SELECT count(*) FROM accounts") == 1,
         "WAL failure must retain committed schema and account data");
-    expect(SqliteStore::open(path, OpenMode::read_only).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_only).has_value(),
         "valid non-WAL version 2 should remain readable");
     expect(configure_wal(db.get()).has_value() && db.text("PRAGMA journal_mode") == "wal",
         "WAL should be enabled after the fault is removed");
@@ -439,10 +445,10 @@ void test_busy_writer_and_reader() {
     initialize(path);
     Database lock(path);
     lock.execute("BEGIN IMMEDIATE");
-    expect(SqliteStore::open(path, OpenMode::read_only).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_only).has_value(),
         "WAL readers should work while another writer holds the lock");
     const auto start = std::chrono::steady_clock::now();
-    const auto busy = SqliteStore::open(path, OpenMode::read_write_create);
+    const auto busy = SqliteDatabase::open(path, OpenMode::read_write_create);
     const auto elapsed = std::chrono::steady_clock::now() - start;
     expect(!busy && busy.error().code == ErrorCode::busy &&
                busy.error().stage == "storage.transaction",
@@ -450,7 +456,7 @@ void test_busy_writer_and_reader() {
     expect(elapsed >= std::chrono::milliseconds{700} && elapsed < std::chrono::seconds{5},
         "busy wait should be finite and near the configured timeout");
     lock.execute("ROLLBACK");
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value(),
         "opening should recover after the external lock is released");
 }
 
@@ -508,15 +514,16 @@ void test_constraints_and_raw_bytes() {
     db.execute(insert_message);
     expect(db.integer("SELECT id FROM messages") > 1,
         "AUTOINCREMENT must not reuse a deleted local ID");
-    expect(SqliteStore::open(path, OpenMode::read_only).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_only).has_value(),
         "ordinary table data must not affect structure validation");
 }
 
 void test_memory_and_statistics() {
     using namespace mailai::store_detail;
-    auto memory = SqliteStore::open(":memory:", OpenMode::read_write_create);
+    auto memory = SqliteDatabase::open(":memory:", OpenMode::read_write_create);
     expect(memory.has_value(), "in-memory schema should initialize without requiring WAL");
-    expect(memory->ensure_account({"school", "school", "test@example.invalid"}, settings())
+    expect(AccountStore{*memory}
+               .ensure_account({"school", "school", "test@example.invalid"}, settings())
                .has_value(),
         "in-memory store should support writes");
     TempDirectory directory;
@@ -528,7 +535,7 @@ void test_memory_and_statistics() {
     expect(db.integer("SELECT count(*) FROM sqlite_schema WHERE name='sqlite_stat1'") == 1,
         "statistics fixture should actually contain a statistics table");
     for (auto mode : modes)
-        expect(SqliteStore::open(path, mode).has_value(),
+        expect(SqliteDatabase::open(path, mode).has_value(),
             "VACUUM and ANALYZE should not invalidate the application format");
 }
 
@@ -542,7 +549,7 @@ void test_corrupt_schema() {
             "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql='malformed sql' WHERE "
             "name='accounts'; PRAGMA writable_schema=OFF;");
     }
-    for (auto mode : modes) expect_storage_error(SqliteStore::open(path, mode));
+    for (auto mode : modes) expect_storage_error(SqliteDatabase::open(path, mode));
     expect(std::filesystem::file_size(path) > 0,
         "corrupt schema file must not be removed or replaced with an empty file");
 }

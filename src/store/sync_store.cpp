@@ -1,4 +1,4 @@
-#include "sqlite_sync.h"
+#include "mailai/sync_store.h"
 
 #include <algorithm>
 #include <array>
@@ -10,8 +10,8 @@
 #include <utility>
 
 #include "mailai/error_message.h"
-#include "mailai/store.h"
 #include "sqlite_rows.h"
+#include "sqlite_sync.h"
 #include "sqlite_utils.h"
 #include "sync_policy.h"
 
@@ -117,8 +117,9 @@ Status register_history(const SqlContext& context,
         WHERE account_id = ?1 AND folder = ?2 AND uid_validity = ?3 AND uid BETWEEN ?4 AND ?5
         ORDER BY uid
     )sql";
+    const auto [low, high] = std::ranges::minmax(candidates);
     auto known = context.query_all(known_sql,
-        {account_id, folder, validity, candidates.front(), candidates.back()},
+        {account_id, folder, validity, low, high},
         store_detail::decode_scalar<std::uint32_t>);
     if (!known)
         return std::unexpected(known.error());
@@ -157,8 +158,8 @@ Result<SyncState> load_sync_state(
 }
 }  // namespace store_detail
 
-Result<SyncState> SqliteStore::state(const AccountId& account_id, std::string_view folder) {
-    const SqlContext context{db_, "storage.state", account_id};
+Result<SyncState> SyncStore::state(const AccountId& account_id, std::string_view folder) {
+    const SqlContext context{database_, "storage.state", account_id};
     if (account_id.empty() || folder.empty()) {
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::account_folder_required);
@@ -166,9 +167,9 @@ Result<SyncState> SqliteStore::state(const AccountId& account_id, std::string_vi
     return store_detail::load_sync_state(context, account_id, folder);
 }
 
-Result<std::vector<RemoteKey>> SqliteStore::pending(
+Result<std::vector<RemoteKey>> SyncStore::pending(
     const AccountId& account_id, std::string_view folder) {
-    const SqlContext context{db_, "storage.pending", account_id};
+    const SqlContext context{database_, "storage.pending", account_id};
     if (account_id.empty() || folder.empty()) {
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::account_folder_required);
@@ -199,9 +200,9 @@ Result<std::vector<RemoteKey>> SqliteStore::pending(
     return result;
 }
 
-Result<std::size_t> SqliteStore::known_count(
+Result<std::size_t> SyncStore::known_count(
     const AccountId& account_id, std::string_view folder, std::uint32_t uid_validity) {
-    const SqlContext context{db_, "storage.history", account_id};
+    const SqlContext context{database_, "storage.history", account_id};
     // 分别走两个远端键索引。解析失败可能重复计数，只会略微扩大查询范围。
     constexpr const char* sql = R"sql(
         SELECT (SELECT count(*) FROM messages
@@ -216,8 +217,8 @@ Result<std::size_t> SqliteStore::known_count(
     return count->value_or(0);
 }
 
-Result<bool> SqliteStore::auth_paused(const AccountId& account_id, std::string_view folder) {
-    const SqlContext context{db_, "storage.state", account_id};
+Result<bool> SyncStore::auth_paused(const AccountId& account_id, std::string_view folder) {
+    const SqlContext context{database_, "storage.state", account_id};
     auto paused =
         context.query_one("SELECT auth_paused FROM sync_state WHERE account_id=?1 AND folder=?2",
             {account_id, folder},
@@ -227,9 +228,9 @@ Result<bool> SqliteStore::auth_paused(const AccountId& account_id, std::string_v
     return paused->value_or(false);
 }
 
-Result<std::vector<RemoteKey>> SqliteStore::due_downloads(
+Result<std::vector<RemoteKey>> SyncStore::due_downloads(
     const AccountId& account_id, std::string_view folder, std::int64_t now, bool retry) {
-    const SqlContext context{db_, "storage.pending", account_id};
+    const SqlContext context{database_, "storage.pending", account_id};
     constexpr const char* sql = R"sql(
         SELECT p.uid_validity, p.uid, p.retryable, coalesce(p.last_error_code,'')
         FROM sync_pending AS p JOIN sync_state AS s USING(account_id,folder,uid_validity)
@@ -257,26 +258,18 @@ Result<std::vector<RemoteKey>> SqliteStore::due_downloads(
     return result;
 }
 
-Result<std::vector<MailId>> SqliteStore::failed_parses() {
-    const SqlContext context{db_, "storage.reparse"};
-    return context.query_all(
-        "SELECT m.id FROM messages AS m JOIN sync_state AS s USING(account_id,folder,uid_validity) "
-        "WHERE m.folder='INBOX' AND m.parse_state='failed' AND m.historical=0 ORDER BY m.id",
-        {},
-        store_detail::decode_scalar<MailId>);
-}
-
-Result<std::size_t> SqliteStore::schedule(const AccountId& account_id,
+Result<std::size_t> SyncStore::schedule(const AccountId& account_id,
     std::string_view folder,
     const MailboxSnapshot& snapshot,
     std::size_t initial_limit,
     std::size_t history_limit) {
-    const SqlContext context{db_, "storage.schedule", account_id};
+    const SqlContext context{database_, "storage.schedule", account_id};
     if (account_id.empty() || folder.empty() || snapshot.uid_validity == 0 || initial_limit == 0) {
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::invalid_discovery_settings);
     }
-    if (std::find(snapshot.uids.begin(), snapshot.uids.end(), 0) != snapshot.uids.end()) {
+    if (std::ranges::contains(snapshot.uids, 0U) ||
+        std::ranges::contains(snapshot.arrival_uids, 0U)) {
         return context.fail(ErrorCode::invalid_argument, error_message::storage::zero_uid);
     }
 
@@ -305,7 +298,8 @@ Result<std::size_t> SqliteStore::schedule(const AccountId& account_id,
 
     auto first = uids.begin();
     if (new_range)
-        first = uids.end() - std::min(uids.size(), initial_limit);
+        first = snapshot.arrival_uids.empty() ? uids.end() - std::min(uids.size(), initial_limit)
+                                              : uids.end();
     else
         first = std::upper_bound(uids.begin(), uids.end(), current->last_discovered_uid);
 
@@ -323,18 +317,30 @@ Result<std::size_t> SqliteStore::schedule(const AccountId& account_id,
     if (!saved)
         return std::unexpected(saved.error());
 
-    const auto before = sqlite3_total_changes64(db_);
+    const auto before = context.total_changes();
     auto registered =
         register_pending(context, account_id, folder, snapshot.uid_validity, {first, uids.end()});
     if (!registered)
         return std::unexpected(registered.error());
 
-    auto history = register_history(
-        context, account_id, folder, snapshot.uid_validity, {uids.begin(), first}, history_limit);
+    std::span<const std::uint32_t> older{uids.begin(), first};
+    if (!snapshot.arrival_uids.empty()) {
+        // 旧版按大 UID 首次同步，可能漏掉水位以下的近期邮件。按接收时间补齐，
+        // 已缓存或等待重试的任务保持原状，不能再往前多补一页。
+        const std::span<const std::uint32_t> ordered{snapshot.arrival_uids};
+        const auto recent = ordered.last(std::min(initial_limit, ordered.size()));
+        auto added = register_history(
+            context, account_id, folder, snapshot.uid_validity, recent, recent.size());
+        if (!added)
+            return std::unexpected(added.error());
+        older = ordered.first(ordered.size() - recent.size());
+    }
+    auto history =
+        register_history(context, account_id, folder, snapshot.uid_validity, older, history_limit);
     if (!history)
         return std::unexpected(history.error());
 
-    const auto inserted = sqlite3_total_changes64(db_) - before;
+    const auto inserted = context.total_changes() - before;
     if (auto committed = context.commit(*transaction); !committed)
         return std::unexpected(committed.error());
     return static_cast<std::size_t>(inserted);

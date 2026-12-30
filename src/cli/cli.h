@@ -6,13 +6,13 @@
 
 #include "cli_login.h"
 #include "cli_terminal.h"
-#include "mailai/services.h"
+#include "mailai/operations.h"
 
 namespace mailai::cli {
 
 // args 不包含程序名
 int run_cli(const std::vector<std::string>& args,
-    const MailServices& services,
+    const MailOperations& operations,
     std::ostream& out,
     std::ostream& err,
     const TerminalOptions& terminal = {},

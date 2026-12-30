@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "mailai/model.h"
+#include "mailai/sqlite_database.h"
 
 namespace mailai::store_detail {
 
@@ -88,6 +89,10 @@ using DecodedValue = typename std::invoke_result_t<Decoder, const SqlRow&>::valu
 // 借用数据库连接，在单次操作中统一 SQLite 操作和错误上下文。
 class SqlContext {
 public:
+    SqlContext(SqliteDatabase& database,
+        std::string_view stage,
+        std::optional<AccountId> account_id = {},
+        std::optional<MailId> mail_id = {});
     SqlContext(sqlite3* db,
         std::string_view stage,
         std::optional<AccountId> account_id = {},
@@ -109,6 +114,7 @@ public:
     Result<Transaction> begin(TransactionMode mode) const;
     Status commit(Transaction& transaction) const;
     int changes() const;
+    std::int64_t total_changes() const;
     Result<std::int64_t> query_integer(std::string_view sql) const;
 
     // 没有结果时返回空 optional，多于一行时返回存储错误。

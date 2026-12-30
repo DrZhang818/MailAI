@@ -14,7 +14,8 @@
 #include <thread>
 #include <utility>
 
-#include "mailai/store.h"
+#include "mailai/mail_read_store.h"
+#include "mailai/sqlite_database.h"
 #include "store_test_support.h"
 
 namespace {
@@ -233,12 +234,12 @@ void test_invalid_arguments_and_filesystem_errors() {
 void test_read_only_database_access_does_not_take_directory_lock() {
     TempDirectory directory;
     const auto path = directory.path() / "cache.sqlite3";
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value(),
         "cache should initialize");
     LockHolder holder(directory.path());
 
-    auto store = SqliteStore::open(path, OpenMode::read_only);
-    expect(store.has_value() && store->list({}).has_value(),
+    auto database = SqliteDatabase::open(path, OpenMode::read_only);
+    expect(database.has_value() && MailReadStore{*database}.list({}).has_value(),
         "holding the directory lock must not block existing read-only cache access");
 }
 }  // namespace

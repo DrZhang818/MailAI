@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "attachment_encoding.h"
 #include "html_extract.h"
 #include "mailai/error_message.h"
 #include "message_limits.h"
@@ -80,7 +81,28 @@ Status validate_mime_structure(GMimeObject* part, std::size_t depth, std::size_t
     return {};
 }
 
-Result<GMimePtr<GMimeMessage>> parse_mime_message(std::string_view raw) {
+enum class MimePolicy { tolerant, require_complete };
+
+// 收信时允许 GMime 尽量恢复正文，导出时拒绝可能改变附件定位或内容的结构错误。
+void check_structure_warning(gint64, GMimeParserWarning warning, const gchar*, gpointer flag) {
+    switch (warning) {
+        case GMIME_WARN_MALFORMED_MULTIPART:
+        case GMIME_WARN_TRUNCATED_MESSAGE:
+        case GMIME_WARN_MALFORMED_MESSAGE:
+        case GMIME_CRIT_CONFLICTING_HEADER:
+        case GMIME_CRIT_CONFLICTING_PARAMETER:
+        case GMIME_CRIT_MULTIPART_WITHOUT_BOUNDARY:
+        case GMIME_CRIT_NESTING_OVERFLOW:
+        case GMIME_CRIT_PART_WITHOUT_HEADERS_OR_CONTENT:
+            *static_cast<bool*>(flag) = true;
+            break;
+        default:
+            break;
+    }
+}
+
+Result<GMimePtr<GMimeMessage>> parse_mime_message(
+    std::string_view raw, MimePolicy policy = MimePolicy::tolerant) {
     if (raw.empty()) {
         return parse_failure(error_message::mime::empty_message);
     }
@@ -91,9 +113,21 @@ Result<GMimePtr<GMimeMessage>> parse_mime_message(std::string_view raw) {
     static std::once_flag gmime_init_flag;
     std::call_once(gmime_init_flag, g_mime_init);
 
+    bool damaged = false;
+    std::unique_ptr<GMimeParserOptions, decltype(&g_mime_parser_options_free)> options{
+        nullptr, &g_mime_parser_options_free
+    };
+    if (policy == MimePolicy::require_complete) {
+        options.reset(g_mime_parser_options_new());
+        g_mime_parser_options_set_warning_callback(
+            options.get(), check_structure_warning, &damaged, nullptr);
+    }
+
     GMimePtr<GMimeStream> stream{g_mime_stream_mem_new_with_buffer(raw.data(), raw.size())};
     GMimePtr<GMimeParser> parser{g_mime_parser_new_with_stream(stream.get())};
-    GMimePtr<GMimeMessage> message{g_mime_parser_construct_message(parser.get(), nullptr)};
+    GMimePtr<GMimeMessage> message{g_mime_parser_construct_message(parser.get(), options.get())};
+    if (damaged)
+        return parse_failure(error_message::attachment::corrupt);
     if (!message) {
         return parse_failure(error_message::mime::message_parse_failed);
     }
@@ -290,7 +324,7 @@ Result<BodyCandidate> select_body_candidate(
     return candidate;
 }
 
-Result<AttachmentInfo> read_attachment_info(GMimePart* part) {
+Result<AttachmentInfo> read_attachment_info(GMimePart* part, std::string* bytes = nullptr) {
     AttachmentInfo info;
 
     // 1. 读取文件名
@@ -315,9 +349,9 @@ Result<AttachmentInfo> read_attachment_info(GMimePart* part) {
     }
     info.media_type = media_type.get();
 
-    // 3. 获取附件内容并创建空数据流
+    // 3. 仅为需要导出的附件保留解码内容，其余只统计大小。
     GMimeDataWrapper* content = g_mime_part_get_content(part);
-    GMimePtr<GMimeStream> sink{g_mime_stream_null_new()};
+    GMimePtr<GMimeStream> sink{bytes ? g_mime_stream_mem_new() : g_mime_stream_null_new()};
     if (content == nullptr || !sink) {
         return parse_failure(error_message::mime::attachment_content_failed);
     }
@@ -329,11 +363,17 @@ Result<AttachmentInfo> read_attachment_info(GMimePart* part) {
     }
     info.size_bytes = static_cast<std::uint64_t>(size);
 
-    // 5. 返回附件信息
+    if (bytes && size > 0) {
+        const auto* buffer = g_mime_stream_mem_get_byte_array(GMIME_STREAM_MEM(sink.get()));
+        if (!buffer || buffer->len != info.size_bytes)
+            return parse_failure(error_message::mime::attachment_decode_failed);
+        bytes->assign(reinterpret_cast<const char*>(buffer->data), buffer->len);
+    }
     return info;
 }
 
-Status collect_attachments(GMimeObject* part, std::vector<AttachmentInfo>& attachments) {
+template <class Visitor>
+Status visit_attachments(GMimeObject* part, const Visitor& visit) {
     // 1. 判断当前部件是否为附件
     if (part == nullptr) {
         return {};
@@ -343,13 +383,7 @@ Status collect_attachments(GMimeObject* part, std::vector<AttachmentInfo>& attac
             return parse_failure(error_message::mime::unsupported_attachment);
         }
 
-        auto info = read_attachment_info(GMIME_PART(part));
-        if (!info) {
-            return std::unexpected(info.error());
-        }
-
-        attachments.push_back(std::move(*info));
-        return {};
+        return visit(GMIME_PART(part));
     }
 
     // 2. 按原顺序递归遍历子部件
@@ -359,7 +393,7 @@ Status collect_attachments(GMimeObject* part, std::vector<AttachmentInfo>& attac
 
         for (int i = 0; i < count; ++i) {
             GMimeObject* child = g_mime_multipart_get_part(multipart, i);
-            auto status = collect_attachments(child, attachments);
+            auto status = visit_attachments(child, visit);
             if (!status) {
                 return status;
             }
@@ -401,6 +435,41 @@ void read_message_headers(GMimeMessage* message, ParsedMail& result) {
 }
 
 }  // namespace
+
+Result<std::string> extract_attachment(
+    std::string_view raw, std::span<const AttachmentInfo> cached, std::size_t ordinal) {
+    namespace errors = error_message::attachment;
+    if (ordinal >= cached.size())
+        return parse_failure(errors::missing_part);
+
+    auto message = parse_mime_message(raw, MimePolicy::require_complete);
+    if (!message)
+        return std::unexpected(message.error());
+
+    std::string bytes;
+    std::size_t index = 0;
+    auto status = visit_attachments(
+        g_mime_message_get_mime_part(message->get()), [&](GMimePart* part) -> Status {
+            if (index >= cached.size())
+                return parse_failure(errors::mismatch);
+            const bool selected = index == ordinal;
+            if (selected && !mime_detail::valid_attachment_encoding(part))
+                return parse_failure(errors::corrupt);
+            auto info = read_attachment_info(part, selected ? &bytes : nullptr);
+            if (!info)
+                return std::unexpected(info.error());
+            const auto& expected = cached[index++];
+            if (info->name != expected.name || info->media_type != expected.media_type ||
+                info->size_bytes != expected.size_bytes)
+                return parse_failure(errors::mismatch);
+            return {};
+        });
+    if (!status)
+        return std::unexpected(status.error());
+    if (index != cached.size())
+        return parse_failure(errors::mismatch);
+    return bytes;
+}
 
 Result<ParsedMail> parse_message(std::string_view raw) {
     auto message = parse_mime_message(raw);
@@ -445,7 +514,14 @@ Result<ParsedMail> parse_message(std::string_view raw) {
 
     read_message_headers(message->get(), result);
 
-    if (auto status = collect_attachments(part, result.attachments); !status) {
+    auto status = visit_attachments(part, [&](GMimePart* attachment) -> Status {
+        auto info = read_attachment_info(attachment);
+        if (!info)
+            return std::unexpected(info.error());
+        result.attachments.push_back(std::move(*info));
+        return {};
+    });
+    if (!status) {
         return std::unexpected(status.error());
     }
 

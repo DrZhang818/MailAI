@@ -53,6 +53,33 @@ int main() {
             1,
             {9});
 
+        expect_protocol_error("* OK [UIDVALIDITY 77]\n* bad EXISTS\n* SEARCH 1");
+        using mailai::imap_detail::parse_inbox_status;
+        const auto status =
+            parse_inbox_status("* STATUS inbox (MESSAGES 0 UIDVALIDITY 77)\r\n", account_id);
+        expect(status && status->exists == 0 && status->uid_validity == 77, "empty INBOX status");
+        for (const auto* invalid :
+            {"* STATUS other (MESSAGES 9 UIDVALIDITY 77)",
+                "* STATUS INBOX (MESSAGES 1)",
+                "* STATUS INBOX (UIDVALIDITY 77)",
+                "* STATUS INBOX (UIDVALIDITY 77 MESSAGES -1)",
+                "* STATUS INBOX (UIDVALIDITY 77 MESSAGES 4 MESSAGES 5)"}) {
+            expect(!parse_inbox_status(invalid, account_id), "reject invalid INBOX status");
+        }
+        using mailai::imap_detail::parse_arrivals;
+        const std::string dates =
+            "* 9 FETCH (FLAGS (\\Seen))\r\n"
+            "* 1 FETCH (UID 27 INTERNALDATE \"1-Jan-1970 08:00:00 +0800\")\r\n";
+        const auto arrivals = parse_arrivals(dates, account_id, 77, 77);
+        expect(arrivals && arrivals->size() == 1 && arrivals->front().first == 0 &&
+                   arrivals->front().second == 27,
+            "parse UTC arrival separately from UID");
+        expect(!parse_arrivals(dates, account_id, 0, 77), "reconnect requires identity");
+        expect(!parse_arrivals("* OK [UIDVALIDITY 78]\r\n" + dates, account_id, 0, 77),
+            "reject dates after identity change");
+        expect(
+            !parse_arrivals("* 1 FETCH (UID 1 INTERNALDATE \"invalid\")\r\n", account_id, 77, 77),
+            "reject malformed dates");
         expect_protocol_error("");
         expect_protocol_error("* OK [UIDVALIDITY 77]\n");
         expect_protocol_error("* SEARCH\n");

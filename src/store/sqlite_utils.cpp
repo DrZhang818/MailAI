@@ -207,6 +207,12 @@ Status SqlRow::column(int index, Blob& value) const {
     return {};
 }
 
+SqlContext::SqlContext(SqliteDatabase& database,
+    std::string_view stage,
+    std::optional<AccountId> account_id,
+    std::optional<MailId> mail_id)
+    : SqlContext(database.db_, stage, std::move(account_id), mail_id) {}
+
 SqlContext::SqlContext(sqlite3* db,
     std::string_view stage,
     std::optional<AccountId> account_id,
@@ -319,6 +325,10 @@ Status SqlContext::commit(Transaction& transaction) const {
 
 int SqlContext::changes() const {
     return sqlite3_changes(db_);
+}
+
+std::int64_t SqlContext::total_changes() const {
+    return sqlite3_total_changes64(db_);
 }
 
 }  // namespace mailai::store_detail

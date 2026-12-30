@@ -2,7 +2,8 @@
 #include <iostream>
 #include <utility>
 
-#include "mailai/store.h"
+#include "mailai/mail_read_store.h"
+#include "mailai/sqlite_database.h"
 #include "store_test_support.h"
 
 namespace {
@@ -11,7 +12,7 @@ using namespace store_test;
 constexpr std::array modes{OpenMode::read_only, OpenMode::read_write_create};
 
 void initialize(const std::filesystem::path& path) {
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value(),
         "test database should initialize");
 }
 
@@ -55,27 +56,29 @@ void test_empty_and_unknown_accounts() {
     const auto path = directory.path() / "empty.sqlite3";
     initialize(path);
     for (auto mode : modes) {
-        auto store = SqliteStore::open(path, mode);
-        expect(store.has_value(), "empty version 1 should open");
-        const auto result = store->list(InboxQuery{});
+        auto database = SqliteDatabase::open(path, mode);
+        expect(database.has_value(), "empty version 1 should open");
+        MailReadStore mails{*database};
+        const auto result = mails.list(InboxQuery{});
         expect(result.has_value() && result->empty(), "empty database should return an empty list");
     }
     Database db(path);
     insert_account(db);
     for (auto mode : modes) {
-        auto store = SqliteStore::open(path, mode);
-        expect(store.has_value(), "known account database should open");
-        const auto known = store->list(InboxQuery{AccountId{"school"}});
+        auto database = SqliteDatabase::open(path, mode);
+        expect(database.has_value(), "known account database should open");
+        MailReadStore mails{*database};
+        const auto known = mails.list(InboxQuery{AccountId{"school"}});
         expect(known.has_value() && known->empty(), "known empty account should succeed");
         for (const auto* id : {"missing", "", "all", "' OR 1=1 --"}) {
-            const auto result = store->list(InboxQuery{AccountId{id}});
+            const auto result = mails.list(InboxQuery{AccountId{id}});
             expect(!result && result.error().code == ErrorCode::unknown_account,
                 "unknown account should be distinguished from an empty inbox");
             expect(result.error().account_id == AccountId{id} &&
                        result.error().stage == "storage.list",
                 "unknown account should include query context");
         }
-        const auto repeated = store->list(InboxQuery{AccountId{"school"}});
+        const auto repeated = mails.list(InboxQuery{AccountId{"school"}});
         expect(repeated.has_value() && repeated->empty(),
             "query should remain usable after unknown account errors");
     }
@@ -120,24 +123,25 @@ void test_all_fields_order_and_filter() {
             false}
     };
     for (auto mode : modes) {
-        auto store = SqliteStore::open(path, mode);
-        expect(store.has_value(), "populated database should reopen");
-        auto page = store->list(InboxQuery{std::nullopt, std::nullopt, InboxOrder::id, 2, 1});
+        auto database = SqliteDatabase::open(path, mode);
+        expect(database.has_value(), "populated database should reopen");
+        MailReadStore mails{*database};
+        auto page = mails.list(InboxQuery{std::nullopt, std::nullopt, InboxOrder::id, 2, 1});
         expect(page && page->size() == 2 && (*page)[0].id == 42 && (*page)[1].id == 43,
             "sort by ID before slicing");
-        auto search = store->list(InboxQuery{AccountId{"school"}, "通知", InboxOrder::time, 1, 1});
+        auto search = mails.list(InboxQuery{AccountId{"school"}, "通知", InboxOrder::time, 1, 1});
         expect(search && search->size() == 1 && search->front().id == 44,
             "account and keyword filtering precede time pagination");
-        const auto all = store->list(InboxQuery{});
+        const auto all = mails.list(InboxQuery{});
         expect(all.has_value() && all->size() == expected.size(), "all mail should be returned");
         for (std::size_t i = 0; i < expected.size(); ++i) expect_item((*all)[i], expected[i]);
-        const auto school = store->list(InboxQuery{AccountId{"school"}});
+        const auto school = mails.list(InboxQuery{AccountId{"school"}});
         expect(
             school.has_value() && school->size() == 3, "account filter should exclude other mail");
         expect_item((*school)[0], expected[0]);
         expect_item((*school)[1], expected[2]);
         expect_item((*school)[2], expected[3]);
-        const auto other = store->list(InboxQuery{AccountId{"other"}});
+        const auto other = mails.list(InboxQuery{AccountId{"other"}});
         expect(other.has_value() && other->size() == 1, "other account should have one result");
         expect_item((*other)[0], expected[1]);
     }
@@ -160,12 +164,13 @@ void test_bound_account_and_owned_text() {
     )sql");
     std::vector<InboxItem> saved;
     {
-        auto store = SqliteStore::open(path, OpenMode::read_only);
-        expect(store.has_value(), "quoted account database should open");
-        auto result = store->list(InboxQuery{AccountId{"team's"}});
+        auto database = SqliteDatabase::open(path, OpenMode::read_only);
+        expect(database.has_value(), "quoted account database should open");
+        MailReadStore mails{*database};
+        auto result = mails.list(InboxQuery{AccountId{"team's"}});
         expect(result.has_value() && result->size() == 1, "quoted account should be bound as data");
         saved = std::move(*result);
-        const auto unknown = store->list(InboxQuery{AccountId{"team's' OR 1=1 --"}});
+        const auto unknown = mails.list(InboxQuery{AccountId{"team's' OR 1=1 --"}});
         expect(!unknown && unknown.error().code == ErrorCode::unknown_account,
             "SQL-looking account input must not broaden the query");
     }
@@ -188,15 +193,16 @@ void test_queries_preserve_data_and_see_account_renames() {
     const auto catalog = db.catalog();
     const auto accounts = db.rows("SELECT * FROM accounts ORDER BY id");
     const auto messages = db.rows("SELECT * FROM messages ORDER BY id");
-    auto store = SqliteStore::open(path, OpenMode::read_only);
-    expect(store.has_value(), "database should open read-only");
-    expect(store->list(InboxQuery{}).has_value(), "read-only listing should work");
+    auto database = SqliteDatabase::open(path, OpenMode::read_only);
+    expect(database.has_value(), "database should open read-only");
+    MailReadStore mails{*database};
+    expect(mails.list(InboxQuery{}).has_value(), "read-only listing should work");
     expect(db.catalog() == catalog && db.rows("SELECT * FROM accounts ORDER BY id") == accounts &&
                db.rows("SELECT * FROM messages ORDER BY id") == messages &&
                db.integer("PRAGMA user_version") == 2,
         "listing must preserve schema, version and records");
     db.execute("UPDATE accounts SET display_name='新的显示名称' WHERE id='school'");
-    const auto renamed = store->list(InboxQuery{AccountId{"school"}});
+    const auto renamed = mails.list(InboxQuery{AccountId{"school"}});
     expect(renamed.has_value() && renamed->size() == 3, "listing should work after account rename");
     for (const auto& item : *renamed)
         expect(
@@ -207,12 +213,13 @@ void test_sqlite_errors_are_reported_and_transactions_end() {
     TempDirectory directory;
     const auto path = directory.path() / "sql-error.sqlite3";
     seed(path);
-    auto store = SqliteStore::open(path, OpenMode::read_only);
-    expect(store.has_value(), "database should open before schema is changed externally");
+    auto database = SqliteDatabase::open(path, OpenMode::read_only);
+    expect(database.has_value(), "database should open before schema is changed externally");
+    MailReadStore mails{*database};
     Database db(path);
     db.execute("DROP TABLE messages");
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto result = store->list(InboxQuery{});
+        const auto result = mails.list(InboxQuery{});
         expect(!result && result.error().code == ErrorCode::storage_error &&
                    result.error().stage == "storage.list" && !result.error().message.empty(),
             "SQL failures should be reported without leaking an active read transaction");
@@ -233,10 +240,11 @@ void test_invalid_rows_do_not_return_partial_results() {
         seed(path);
         Database db(path);
         db.execute(mutation);
-        auto store = SqliteStore::open(path, OpenMode::read_only);
-        expect(store.has_value(), "structure validation should not scan every stored mail");
+        auto database = SqliteDatabase::open(path, OpenMode::read_only);
+        expect(database.has_value(), "structure validation should not scan every stored mail");
+        MailReadStore mails{*database};
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto result = store->list(InboxQuery{});
+            const auto result = mails.list(InboxQuery{});
             expect(!result && result.error().code == ErrorCode::storage_error &&
                        result.error().stage == "storage.list",
                 "invalid stored fields should reject the result, not return partial mail");

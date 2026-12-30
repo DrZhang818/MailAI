@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "mailai/error_message.h"
-#include "mailai/store.h"
+#include "mailai/sync_store.h"
 #include "sqlite_sync.h"
 #include "sqlite_utils.h"
 #include "sync_policy.h"
@@ -169,8 +169,8 @@ Status update_pending_after_parse(
 }
 }  // namespace
 
-Result<MailId> SqliteStore::complete(const FetchedMail& mail, const Result<ParsedMail>& parsed) {
-    const SqlContext context{db_, "storage.complete", mail.key.account_id};
+Result<MailId> SyncStore::complete(const FetchedMail& mail, const Result<ParsedMail>& parsed) {
+    const SqlContext context{database_, "storage.complete", mail.key.account_id};
     auto valid = validate_completion(context, mail.key, parsed);
     if (!valid)
         return std::unexpected(valid.error());
@@ -203,8 +203,8 @@ Result<MailId> SqliteStore::complete(const FetchedMail& mail, const Result<Parse
     return *saved;
 }
 
-Status SqliteStore::fail(const RemoteKey& key, const Error& error, std::int64_t failed_at) {
-    const SqlContext context{db_, "storage.fail", key.account_id};
+Status SyncStore::fail(const RemoteKey& key, const Error& error, std::int64_t failed_at) {
+    const SqlContext context{database_, "storage.fail", key.account_id};
     const auto name = error_code_name(error.code);
     if (!valid_key(key) || name.empty() || error.message.empty()) {
         return context.fail(
@@ -271,11 +271,11 @@ Status SqliteStore::fail(const RemoteKey& key, const Error& error, std::int64_t 
     return context.commit(*transaction);
 }
 
-Status SqliteStore::record_outcome(const AccountId& account_id,
+Status SyncStore::record_outcome(const AccountId& account_id,
     std::string_view folder,
     const Result<SyncSummary>& outcome,
     std::int64_t attempted_at) {
-    const SqlContext context{db_, "storage.outcome", account_id};
+    const SqlContext context{database_, "storage.outcome", account_id};
     if (account_id.empty() || folder.empty()) {
         return context.fail(
             ErrorCode::invalid_argument, error_message::storage::account_folder_required);

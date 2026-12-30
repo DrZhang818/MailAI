@@ -34,6 +34,8 @@ int main() {
     try {
         expect_date("21-Nov-2026 10:00:00 +0800", 1795226400);
         expect_date("21-nOv-2026 10:00:00 -0530", 1795275000);
+        expect_date("1-Jan-1970 00:00:00 +0000", 0);
+        expect_date("9-Jan-1970 08:00:00 +0800", 691200);
         expect_date(" 1-Jan-1970 00:00:00 +0000", 0);
         expect_date("01-JAN-1970 00:00:00 +0030", -1800);
         expect_date("31-Dec-1969 23:59:59 +0000", -1);
@@ -46,7 +48,9 @@ int main() {
         expect_invalid_date("");
         expect_invalid_date("\"21-Nov-2026 10:00:00 +0800\"");
         expect_invalid_date("21-Nov-2026 10:00:00 +0800 ");
-        expect_invalid_date("1-Nov-2026 10:00:00 +0800");
+        expect_invalid_date("x-Nov-2026 10:00:00 +0800");
+        expect_invalid_date("0-Nov-2026 10:00:00 +0800");
+        expect_invalid_date("1-Nov-2026 1:00:00 +0800");
         expect_invalid_date("21/Nov-2026 10:00:00 +0800");
         expect_invalid_date("21-Nov-2026T10:00:00 +0800");
         expect_invalid_date("21-Nov-2026 10-00:00 +0800");

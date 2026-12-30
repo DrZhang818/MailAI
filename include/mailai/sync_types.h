@@ -23,6 +23,8 @@ struct MailboxSnapshot {
     std::uint32_t uid_validity{};
     std::vector<std::uint32_t> uids;
     std::optional<std::uint32_t> exists{};
+    // 按实际接收时间从早到晚排列的候选，与用于推进增量水位的 UID 分开。
+    std::vector<std::uint32_t> arrival_uids{};
 };
 
 struct FetchedMail {

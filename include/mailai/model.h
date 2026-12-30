@@ -27,6 +27,14 @@ struct AttachmentInfo {
     std::uint64_t size_bytes{};
 };
 
+// 同一只读快照内的附件记录，下标等于数据库 ordinal。仅导出时读取原文。
+struct AttachmentSnapshot {
+    std::vector<AttachmentInfo> items;
+    std::string raw;
+};
+
+enum class AttachmentRead { metadata, with_raw };
+
 struct BodyTable {
     // 跨行单元格在后续行重复内容，跨列单元格的后续列留空。
     std::vector<std::vector<std::string>> rows;
@@ -55,6 +63,7 @@ struct Mail {
     std::string references{};
     std::vector<AttachmentInfo> attachments{};
     std::vector<BodyBlock> body_blocks{};
+    std::uint64_t raw_size_bytes{};
 };
 
 enum class ErrorCode {

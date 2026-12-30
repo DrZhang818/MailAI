@@ -70,6 +70,35 @@ int main() {
             {"UID SEARCH UID *", "UID SEARCH 1:100000"},
             {header + " 200000", tail},
             newest);
+        // 通配符查询可能返回空集或多条记录，改用有限的具体序号范围。
+        check({}, 0, {"UID SEARCH UID *", "UID SEARCH 99981:100000"}, {header, tail}, newest);
+        check(state,
+            0,
+            {"UID SEARCH UID *", "UID SEARCH 100000:100000"},
+            {header + " 42 200000", "* SEARCH 200000"},
+            {});
+        check(state,
+            0,
+            {"UID SEARCH UID *", "UID SEARCH 100000:100000", "UID SEARCH UID 200001:200002"},
+            {header, "* SEARCH 200002", "* SEARCH 200002"},
+            {200002});
+        int attempts = 0;
+        const auto inconsistent = discover_uids({}, "qq", [&](const std::string&) {
+            return parse_mailbox_snapshot(++attempts == 1 ? header : "* SEARCH", "qq", 77);
+        });
+        expect(!inconsistent && attempts == 2 &&
+                   inconsistent.error().code == ErrorCode::protocol_error,
+            "never accept a nonempty mailbox as empty");
+        int queries = 0;
+        const auto changed_status = discover_uids({}, "qq", [&](const std::string& command) {
+            if (++queries == 1)
+                return parse_mailbox_snapshot("* OK [UIDVALIDITY 77]\n* SEARCH 12", "qq");
+            expect(command == inbox_status_command, "request count only when missing");
+            return parse_inbox_status("* STATUS INBOX (UIDVALIDITY 78 MESSAGES 1)", "qq");
+        });
+        expect(!changed_status && queries == 2 &&
+                   changed_status.error().code == ErrorCode::protocol_error,
+            "do not combine status and search across mailbox identities");
         int calls = 0;
         const auto changed = discover_uids({}, "school", [&](const std::string&) {
             return parse_mailbox_snapshot(

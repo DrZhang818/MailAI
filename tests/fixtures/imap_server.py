@@ -40,6 +40,8 @@ class _Server(socketserver.ThreadingTCPServer):
         self.allow_starttls = allow_starttls
         self.search_requests = 0
         self.search_uids = None
+        self.arrival_dates = {}
+        self.date_queries = []
         self.search_commands = []
         self.search_sizes = []
         self.available_uids = {101}
@@ -128,16 +130,22 @@ class _Handler(socketserver.BaseRequestHandler):
             self.server.select_validities.append(self.server.uid_validity)
             count = (len(set(self.server.search_uids)) if self.server.search_uids is not None
                      else int(self.server.raw is not None))
+            exists = "" if self.server.search_mode == "no_exists" else f"* {count} EXISTS\r\n"
             access = "READ-ONLY" if self.read_only else "READ-WRITE"
             validity = (f"* OK [UIDVALIDITY {self.server.uid_validity}] UIDs valid\r\n"
                         if self.server.uid_validity is not None else "")
             self._send(
                 "* FLAGS (\\Seen)\r\n"
-                f"* {count} EXISTS\r\n* 0 RECENT\r\n"
+                f"{exists}* 0 RECENT\r\n"
                 f"{validity}"
                 "* OK [UIDNEXT 102] Next UID\r\n"
                 f"{tag} OK [{access}] {command} completed\r\n"
             )
+        elif command == "STATUS" and arguments.upper() == "INBOX (MESSAGES UIDVALIDITY)":
+            count = (len(set(self.server.search_uids)) if self.server.search_uids is not None
+                     else int(self.server.raw is not None))
+            self._send(f'* STATUS "INBOX" (UIDVALIDITY {self.server.uid_validity} MESSAGES {count})\r\n'
+                       f'{tag} OK STATUS completed\r\n')
         elif command == "LIST":
             self._send(f'* LIST () "/" "INBOX"\r\n{tag} OK LIST completed\r\n')
         elif command == "NOOP":
@@ -198,7 +206,9 @@ class _Handler(socketserver.BaseRequestHandler):
                 uids = [101] if self.server.raw is not None else []
             uids = sorted(set(uids))
             if upper == "SEARCH UID *":
-                uids = uids[-1:]
+                uids = [] if mode == "empty_wildcard" else uids[-1:]
+            elif upper.startswith("SEARCH SINCE "):
+                uids = [uid for uid in uids if uid in self.server.arrival_dates]
             elif upper.startswith("SEARCH UID "):
                 lo, hi = map(int, upper.split()[2].split(":"))
                 uids = [uid for uid in uids if lo <= uid <= hi]
@@ -212,6 +222,14 @@ class _Handler(socketserver.BaseRequestHandler):
             fields = upper.split(maxsplit=2)
             if len(fields) != 3:
                 self._send(f"{tag} BAD Invalid UID FETCH\r\n")
+                return True
+            if fields[2] == "(UID INTERNALDATE)":
+                ids = list(map(int, fields[1].split(",")))
+                self.server.date_queries.append(ids)
+                for uid in reversed(ids):
+                    date = self.server.arrival_dates[uid]
+                    self._send(f'* {uid} FETCH (UID {uid} INTERNALDATE "{date}")\r\n')
+                self._send(f"{tag} OK UID FETCH completed\r\n")
                 return True
             self.server.fetch_requests += 1
             self.server.fetch_items.append(fields[2])
@@ -251,6 +269,7 @@ class _Handler(socketserver.BaseRequestHandler):
             fields.append(f"FLAGS ({flags})")
         if "INTERNALDATE" in items and mode != "missing-date":
             date = "31-Nov-2026 10:00:00 +0800" if mode == "invalid-date" else "21-Nov-2026 10:00:00 +0800"
+            date = self.server.arrival_dates.get(int(uid), date)
             fields.append(f'INTERNALDATE "{date}"')
         if "RFC822.SIZE" in items:
             fields.append(f"RFC822.SIZE {len(self.server.raw)}")

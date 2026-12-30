@@ -2,7 +2,8 @@
 
 #include <iostream>
 
-#include "mailai/store.h"
+#include "mailai/mail_read_store.h"
+#include "mailai/sqlite_database.h"
 #include "store/schema.h"
 #include "store/sqlite_utils.h"
 #include "store_test_support.h"
@@ -44,13 +45,13 @@ void test_migrate() {
     seed(db);
     expect(std::filesystem::file_size(path.string() + "-wal") > 0, "WAL should contain changes");
     {
-        auto readonly = SqliteStore::open(path, OpenMode::read_only);
-        expect(readonly && readonly->find(42) && !std::filesystem::exists(backup),
+        auto readonly = SqliteDatabase::open(path, OpenMode::read_only);
+        expect(readonly && MailReadStore{*readonly}.find(42) && !std::filesystem::exists(backup),
             "read v1 without writing");
         check_data(db, 1);
     }
-    auto store = SqliteStore::open(path, OpenMode::read_write_create);
-    expect(store.has_value(), "upgrade v1");
+    auto database = SqliteDatabase::open(path, OpenMode::read_write_create);
+    expect(database.has_value(), "upgrade v1");
     check_data(db, 2);
     struct stat info{};
     expect(::stat(backup.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600, "private backup");
@@ -62,7 +63,7 @@ void test_migrate() {
     expect(db.integer("SELECT attempt_count FROM sync_pending WHERE uid=102") == 0 &&
                db.integer("SELECT retryable FROM sync_pending WHERE uid=103") == 0,
         "existing pending jobs preserved");
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value() &&
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value() &&
                !std::filesystem::exists(backup.string() + ".1"),
         "current schema needs no new backup");
 }
@@ -97,7 +98,8 @@ void test_rollback() {
             "migration must roll back");
         check_data(db, 1);
         db.execute("UPDATE messages SET subject='newer'");
-        expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(), "retry migration");
+        expect(
+            SqliteDatabase::open(path, OpenMode::read_write_create).has_value(), "retry migration");
         Database old(dir.path() / "old.db.v1.bak", SQLITE_OPEN_READONLY);
         Database latest(dir.path() / "old.db.v1.bak.1", SQLITE_OPEN_READONLY);
         expect(old.text("SELECT subject FROM messages") == "subject" &&
@@ -158,7 +160,7 @@ void test_backup_failure() {
             std::ofstream(backup) << "invalid";
             ::chmod(backup.c_str(), 0600);
         }
-        expect(!SqliteStore::open(path, OpenMode::read_write_create),
+        expect(!SqliteDatabase::open(path, OpenMode::read_write_create),
             "reject unsafe or corrupt backup");
         check_data(db, 1);
     }

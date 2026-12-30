@@ -14,8 +14,8 @@
 #include <utility>
 
 #include "../src/util/secure_fs.h"
-#include "mailai/services.h"
-#include "mailai/store.h"
+#include "mailai/operations.h"
+#include "mailai/sqlite_database.h"
 #include "test_support.h"
 
 namespace {
@@ -331,21 +331,22 @@ void test_cache_rejects_database_symlinks() {
     const auto cache = root / "cache";
     fs::create_directory(cache);
     const auto database = cache / "cache.sqlite3";
-    expect(SqliteStore::open(database, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(database, OpenMode::read_write_create).has_value(),
         "create a valid fixture database");
 
     const auto alias = root / "cache-alias";
     fs::create_directory_symlink(cache, alias);
-    const auto services = make_runtime_services({{"MAILAI_DATA_DIR", alias.string()}});
-    expect(services.list(DataSource::cache, {}).has_value(),
+    const auto operations = make_runtime_operations({{"MAILAI_DATA_DIR", alias.string()}});
+    expect(operations.list(DataSource::cache, {}).has_value(),
         "a directory alias should still resolve to the verified cache");
 
     const auto moved = root / "other.sqlite3";
     fs::rename(database, moved);
     fs::create_symlink(moved, database);
-    expect(!services.list(DataSource::cache, {}), "read-only cache lookup should reject symlinks");
-    expect(!SqliteStore::open(database, OpenMode::read_only) &&
-               !SqliteStore::open(database, OpenMode::read_write_create),
+    expect(
+        !operations.list(DataSource::cache, {}), "read-only cache lookup should reject symlinks");
+    expect(!SqliteDatabase::open(database, OpenMode::read_only) &&
+               !SqliteDatabase::open(database, OpenMode::read_write_create),
         "SQLite should reject a symbolic link in both open modes");
 
     fs::remove(database);
@@ -353,7 +354,7 @@ void test_cache_rejects_database_symlinks() {
     const auto wal = cache / "cache.sqlite3-wal";
     fs::remove(wal);
     fs::create_symlink(database, wal);
-    expect(!services.list(DataSource::cache, {}), "read-only lookup should reject WAL symlinks");
+    expect(!operations.list(DataSource::cache, {}), "read-only lookup should reject WAL symlinks");
 }
 
 }  // namespace

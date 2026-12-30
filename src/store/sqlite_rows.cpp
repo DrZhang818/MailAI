@@ -13,17 +13,26 @@ Result<ParseState> decode_parse_state(const SqlRow& row, std::string_view state)
 }
 }  // namespace
 
-Result<InboxItem> decode_inbox_item(const SqlRow& row) {
+Result<InboxItem> decode_inbox_item(const SqlRow& row, bool attachment) {
     InboxItem item;
     std::string state;
-    auto decoded = row.read(item.id,
-        item.account_id,
-        item.account_name,
-        item.sender,
-        item.subject,
-        item.received_at_utc,
-        state,
-        item.historical);
+    auto read = [&](auto&... extra) {
+        return row.read(item.id,
+            item.account_id,
+            item.account_name,
+            item.sender,
+            item.subject,
+            item.received_at_utc,
+            state,
+            item.historical,
+            extra...);
+    };
+    auto decoded = [&]() -> Status {
+        if (!attachment)
+            return read();
+        auto& hit = item.attachment.emplace();
+        return read(hit.ordinal, hit.info.name, hit.info.media_type, hit.info.size_bytes);
+    }();
     if (!decoded)
         return std::unexpected(decoded.error());
     if (item.id == 0)
@@ -52,7 +61,8 @@ Result<Mail> decode_mail(const SqlRow& row) {
         mail.historical,
         mail.message_id,
         mail.in_reply_to,
-        mail.references);
+        mail.references,
+        mail.raw_size_bytes);
     if (!decoded)
         return std::unexpected(decoded.error());
     if (mail.uid_validity == 0 || mail.uid == 0)

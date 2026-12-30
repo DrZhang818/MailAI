@@ -4,7 +4,7 @@
 #include <iosfwd>
 #include <string>
 
-#include "mailai/services.h"
+#include "mailai/operations.h"
 
 namespace mailai::cli {
 

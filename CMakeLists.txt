@@ -37,24 +37,35 @@ endfunction()
 
 # 核心库及其公开依赖。
 add_library(mailai_core STATIC
+    src/app/account_operations.cpp
+    src/app/attachments.cpp
+    src/app/cache_catalog.cpp
+    src/app/composition.cpp
+    src/app/demo_catalog.cpp
     src/app/inbox.cpp
     src/app/login_service.cpp
-    src/app/services.cpp
     src/app/sync.cpp
     src/config/config.cpp
     src/config/credential_store.cpp
     src/config/login_profile.cpp
+    src/mail/attachment_encoding.cpp
     src/mail/html_extract.cpp
     src/mail/imap.cpp
     src/mail/imap_protocol.cpp
+    src/mail/imap_recent.cpp
     src/mail/mime.cpp
+    src/store/account_store.cpp
+    src/store/attachment_file.cpp
     src/store/cache.cpp
     src/store/data_dir_lock.cpp
-    src/store/sqlite_store.cpp
-    src/store/sqlite_sync.cpp
+    src/store/mail_read_store.cpp
+    src/store/sqlite_database.cpp
+    src/store/sqlite_status.cpp
+    src/store/sync_store.cpp
     src/store/sqlite_write.cpp
     src/store/sqlite_utils.cpp
     src/store/sqlite_rows.cpp
+    src/store/sqlite_search.cpp
     src/store/backup.cpp
     src/store/schema.cpp
     src/util/secure_fs.cpp
@@ -88,8 +99,10 @@ mailai_configure_target(mailai_core)
 # 可执行程序与 CLI 测试共用同一组命令行实现。
 set(MAILAI_CLI_SOURCES
     src/cli/cli.cpp
+    src/cli/cli_accounts.cpp
     src/cli/cli_login.cpp
     src/cli/cli_output.cpp
+    src/cli/cli_search.cpp
     src/cli/cli_terminal.cpp
 )
 
@@ -100,6 +113,10 @@ add_executable(mail_assistant
 target_link_libraries(mail_assistant PRIVATE mailai_core)
 target_include_directories(mail_assistant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 mailai_configure_target(mail_assistant)
+
+include(GNUInstallDirs)
+install(TARGETS mail_assistant RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(PROGRAMS "$<TARGET_FILE:mail_assistant>" DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME mailai)
 
 # 测试可执行程序：链接核心库，INTERNAL 表示需要访问 src 下的内部头文件。
 function(mailai_add_test_executable target)
@@ -154,7 +171,7 @@ set(MAILAI_MIME_FIXTURES "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mime")
 enable_testing()
 
 mailai_add_unit_test(inbox SOURCES tests/inbox_test.cpp)
-mailai_add_unit_test(services SOURCES tests/services_test.cpp LIBRARIES SQLite3::SQLite3)
+mailai_add_unit_test(operations SOURCES tests/operations_test.cpp LIBRARIES SQLite3::SQLite3)
 mailai_add_unit_test(cli INTERNAL SOURCES tests/cli_test.cpp ${MAILAI_CLI_SOURCES})
 mailai_add_unit_test(config SOURCES tests/config_test.cpp)
 mailai_add_unit_test(login_profile SOURCES tests/login_profile_test.cpp)
@@ -219,5 +236,10 @@ add_test(NAME cli_smoke
         "-DMAIL_ASSISTANT=$<TARGET_FILE:mail_assistant>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_smoke.cmake"
 )
+mailai_add_python_test(install_cli install_test.py 30
+    "${CMAKE_COMMAND}" "${CMAKE_BINARY_DIR}" "$<TARGET_FILE:mail_assistant>")
+mailai_add_python_test(accounts accounts_test.py 90 "$<TARGET_FILE:mail_assistant>")
+mailai_add_python_test(search search_test.py 30 "$<TARGET_FILE:mail_assistant>")
+mailai_add_python_test(attachment attachment_test.py 30 "$<TARGET_FILE:mail_assistant>")
 mailai_add_python_test(offline_reparse offline_reparse_test.py 30 "$<TARGET_FILE:mail_assistant>")
 mailai_add_python_test(cli_integration cli_integration_test.py 90 "$<TARGET_FILE:mail_assistant>")

@@ -45,10 +45,23 @@ int UniqueFd::close() noexcept {
     return fd_ < 0 ? 0 : ::close(std::exchange(fd_, -1));
 }
 
+std::filesystem::path normalized_directory(const std::filesystem::path& directory) {
+    auto target = directory;
+    while (target.filename().empty() || target.filename() == ".") {
+        const auto parent = target.parent_path();
+        if (parent.empty() || parent == target)
+            break;
+        target = parent;
+    }
+    return target;
+}
+
 FdResult open_directory(const std::filesystem::path& path, FollowLink follow) {
     const int flags =
         O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow == FollowLink::no ? O_NOFOLLOW : 0);
-    return open_retrying([&] { return ::open(path.c_str(), flags); });
+    // 末尾的 / 或 /. 会让内核先跟随链接，再检查 O_NOFOLLOW。
+    const auto target = normalized_directory(path);
+    return open_retrying([&] { return ::open(target.c_str(), flags); });
 }
 
 FdResult open_at(int directory_fd, std::string_view name, int flags, mode_t mode) {
@@ -70,6 +83,18 @@ std::expected<struct stat, std::error_code> stat_fd(int fd) {
 
 bool owned_by_current_user(const struct stat& info) noexcept {
     return info.st_uid == ::geteuid();
+}
+
+bool write_all(int fd, std::string_view contents) noexcept {
+    while (!contents.empty()) {
+        const auto written = ::write(fd, contents.data(), contents.size());
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written <= 0)
+            return false;
+        contents.remove_prefix(static_cast<std::size_t>(written));
+    }
+    return true;
 }
 
 std::error_code sync_directory(int directory_fd) noexcept {

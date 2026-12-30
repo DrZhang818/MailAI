@@ -398,7 +398,11 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot(const DiscoveryReques
         });
     }
 
-    auto search = [&](const std::string& command) -> Result<MailboxSnapshot> {
+    struct Response {
+        std::string text;
+        std::uint32_t inherited{};
+    };
+    auto run_command = [&](const std::string& command) -> Result<Response> {
         auto fail = [&](ErrorCode code, const char* message, CURLcode status) {
             return std::unexpected(Error{
                 .code = code,
@@ -445,8 +449,25 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot(const DiscoveryReques
             inherited != 0 &&
             curl_easy_getinfo(*handle, CURLINFO_NUM_CONNECTS, &connections) == CURLE_OK &&
             connections == 0;
-        auto snapshot = imap_detail::parse_mailbox_snapshot(
-            response, state_->config.account.id, reused ? inherited : 0);
+        return Response{std::move(response), reused ? inherited : 0};
+    };
+    auto dates = [&](const std::string& command,
+                     std::uint32_t validity) -> Result<std::vector<imap_detail::Arrival>> {
+        auto reply = run_command(command);
+        if (!reply)
+            return std::unexpected(reply.error());
+        return imap_detail::parse_arrivals(
+            reply->text, state_->config.account.id, reply->inherited, validity);
+    };
+    auto search = [&](const std::string& command) -> Result<MailboxSnapshot> {
+        auto reply = run_command(command);
+        if (!reply)
+            return std::unexpected(reply.error());
+        const auto& response = reply->text;
+        auto snapshot = command == imap_detail::inbox_status_command
+                            ? imap_detail::parse_inbox_status(response, state_->config.account.id)
+                            : imap_detail::parse_mailbox_snapshot(
+                                  response, state_->config.account.id, reply->inherited);
         if (!snapshot) {
             state_->reset();
             return snapshot;
@@ -457,7 +478,7 @@ Result<MailboxSnapshot> ImapSession::read_mailbox_snapshot(const DiscoveryReques
 
     return retry_imap([&]() {
         state_->reset();
-        auto result = imap_detail::discover_uids(request, state_->config.account.id, search);
+        auto result = imap_detail::discover_uids(request, state_->config.account.id, search, dates);
         if (!result)
             state_->reset();
         return result;

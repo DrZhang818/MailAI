@@ -15,10 +15,40 @@ bool contains_keyword(std::string_view text, std::string_view keyword) {
     }).begin() != text.end();
 }
 
+std::string lowercase(std::string value) {
+    for (auto& c : value)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    return value;
+}
+
+bool matches(const AttachmentInfo& info, const AttachmentFilter& filter) {
+    if (!filter.size.contains(info.size_bytes) ||
+        (filter.name && !contains_keyword(info.name, *filter.name)))
+        return false;
+    if (!filter.type)
+        return true;
+    const auto type = lowercase(*filter.type);
+    const auto mime = lowercase(info.media_type);
+    if (type.ends_with("/*"))
+        return mime.starts_with(type.substr(0, type.size() - 1));
+    if (type.contains('/'))
+        return mime == type;
+    return mime.ends_with("/" + type) || lowercase(info.name).ends_with("." + type);
+}
+
 bool matches(const Mail& mail, const InboxQuery& query) {
     if (query.account_id && mail.account_id != query.account_id) {
         return false;
     }
+
+    if ((query.sender && !contains_keyword(mail.sender, *query.sender)) ||
+        (query.subject && !contains_keyword(mail.subject, *query.subject)) ||
+        (query.since && mail.received_at_utc < *query.since) ||
+        (query.until && mail.received_at_utc >= *query.until) ||
+        (query.has_attachment && *query.has_attachment != !mail.attachments.empty()) ||
+        !query.size.contains(mail.raw_size_bytes))
+        return false;
 
     return !query.keyword || query.keyword->empty() ||
            contains_keyword(mail.subject, *query.keyword) ||
@@ -79,7 +109,7 @@ Result<std::vector<InboxItem>> list_inbox(
                 mail.id
             });
         }
-        items.push_back(InboxItem{
+        InboxItem item{
             mail.id,
             mail.account_id,
             account->display_name,
@@ -88,10 +118,24 @@ Result<std::vector<InboxItem>> list_inbox(
             mail.received_at_utc,
             mail.parse_state,
             mail.historical
-        });
+        };
+        if (!query.attachment_rows && !query.attachment.active()) {
+            items.push_back(std::move(item));
+            continue;
+        }
+        for (std::size_t i = 0; i < mail.attachments.size(); ++i) {
+            if (!matches(mail.attachments[i], query.attachment))
+                continue;
+            if (!query.attachment_rows) {
+                items.push_back(std::move(item));
+                break;
+            }
+            item.attachment = AttachmentHit{i, mail.attachments[i]};
+            items.push_back(item);
+        }
     }
 
-    std::ranges::sort(items, [&](const InboxItem& a, const InboxItem& b) {
+    std::ranges::stable_sort(items, [&](const InboxItem& a, const InboxItem& b) {
         if (query.order == InboxOrder::time && a.received_at_utc != b.received_at_utc) {
             return a.received_at_utc > b.received_at_utc;
         }

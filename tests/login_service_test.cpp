@@ -8,8 +8,9 @@
 #include <string>
 #include <string_view>
 
+#include "mailai/account_store.h"
 #include "mailai/login_profile.h"
-#include "mailai/store.h"
+#include "mailai/sqlite_database.h"
 #include "store_test_support.h"
 
 namespace {
@@ -149,6 +150,33 @@ void test_failed_login_and_explicit_environment() {
         "partial explicit server configuration must not fall back to a saved password");
 }
 
+void test_named_accounts_have_independent_credentials() {
+    TempDirectory dir;
+    const Environment env{{"HOME", dir.path().string()}};
+    auto school = input_for(dir.path() / "shared");
+    auto qq = school;
+    qq["MAILAI_ACCOUNT_ID"] = "qq";
+    TestCredentials credentials;
+    const auto keychain = credentials.store();
+    const auto verify = [](const RuntimeConfig&) -> Result<MailboxSnapshot> {
+        return MailboxSnapshot{77, {}};
+    };
+    expect(remember_login(env, school, "first", keychain, verify).has_value(), "primary login");
+    expect(remember_login(env, qq, "second", keychain, verify).has_value(), "secondary login");
+    expect(credentials.values.size() == 2, "an account ID isolates even identical server settings");
+    expect(resolve_sync_settings(env, keychain)->credential_provider() == "first",
+        "adding another mailbox preserves the old default credential");
+    auto secondary = resolve_sync_settings(env, keychain, AccountId{"qq"});
+    expect(
+        secondary && secondary->credential_provider() == "second", "secondary credential selected");
+    expect(set_paused(env, "qq", true).has_value() &&
+               !resolve_sync_settings(env, keychain, AccountId{"qq"}),
+        "pausing prevents credential usage");
+    expect(set_paused(env, "qq", false).has_value(), "manual pause is reversible");
+    expect(forget_login(env, keychain).has_value() && credentials.values.size() == 1,
+        "logging out the primary account keeps secondary credentials");
+}
+
 void test_credential_rollback_and_alias() {
     TempDirectory dir;
     const Environment env{{"HOME", dir.path().string()}};
@@ -202,8 +230,8 @@ void test_existing_cache_identity() {
     auto input = input_for(dir.path());
     auto config = parse_sync_config(input);
     expect(config.has_value(), "fixture configuration");
-    auto cache = SqliteStore::open(dir.path() / "cache.sqlite3", OpenMode::read_write_create);
-    expect(cache && cache->ensure_account(config->account, config->imap).has_value(),
+    auto cache = SqliteDatabase::open(dir.path() / "cache.sqlite3", OpenMode::read_write_create);
+    expect(cache && AccountStore{*cache}.ensure_account(config->account, config->imap).has_value(),
         "fixture existing cache");
     input["MAILAI_IMAP_HOST"] = "another.example.test";
     TestCredentials credentials;
@@ -235,6 +263,7 @@ int main() {
     try {
         test_login_remember_and_logout();
         test_failed_login_and_explicit_environment();
+        test_named_accounts_have_independent_credentials();
         test_credential_rollback_and_alias();
         test_existing_cache_identity();
         std::cout << "Login service tests passed\n";

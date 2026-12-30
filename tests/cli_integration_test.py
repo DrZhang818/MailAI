@@ -200,6 +200,43 @@ def test_history_cli(executable, directory):
                 assert db.execute("SELECT last_discovered_uid FROM sync_state").fetchone() == (200,)
 
 
+def test_reordered_mailbox(executable, directory):
+    # 旧邮箱重建后，高 UID 可能属于旧邮件。另测已有旧水位的缓存。
+    for legacy in (False, True):
+        data = directory / ("legacy-order" if legacy else "fresh-order")
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory),
+               "MAILAI_DATA_DIR": str(data), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        with ImapFixture() as fixture:
+            sync_env = configure(env, fixture)
+            server = fixture.server
+            server.search_uids = list(range(1, 51))
+            server.available_uids = set(server.search_uids)
+            server.arrival_dates = {i: f"2-Dec-2026 12:{25-i:02d}:00 +0800" for i in range(1, 26)}
+            server.arrival_dates[2] = "2-Dec-2026 15:00:00 +0800"
+            if legacy:
+                invoke(executable, sync_env, ["sync"], 0)
+                server.fetch_uids.clear()
+            server.search_mode = "empty_wildcard"
+            invoke(executable, sync_env, ["sync"], 0)
+            assert sorted(map(int, server.fetch_uids)) == list(range(1, 21)), server.fetch_uids
+            assert server.fetch_uids[:2] == ["2", "1"], server.fetch_uids
+            assert server.date_queries and not server.seen
+            with sqlite3.connect(data / "cache.sqlite3") as db:
+                assert db.execute("SELECT last_discovered_uid FROM sync_state").fetchone() == (50,)
+                assert db.execute("SELECT count(*) FROM messages").fetchone() == (40 if legacy else 20,)
+            server.fetch_uids.clear()
+            invoke(executable, sync_env, ["sync"], 0)
+            assert not server.fetch_uids
+            server.search_uids.append(51)
+            server.available_uids.add(51)
+            server.arrival_dates[51] = "3-Dec-2026 12:00:00 +0800"
+            invoke(executable, sync_env, ["sync"], 0)
+            assert server.fetch_uids == ["51"]
+            assert "SEARCH UID 51:51" in server.search_commands
+            invoke(executable, sync_env, ["sync", "--history", "2"], 0)
+            assert sorted(map(int, server.fetch_uids[1:])) == [21, 22]
+
+
 def test_large_mailbox(executable, directory):
     data = directory / "large"
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory),
@@ -407,6 +444,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mailai-cli-") as temporary:
         test_cli(sys.argv[1], pathlib.Path(temporary))
         test_history_cli(sys.argv[1], pathlib.Path(temporary))
+        test_reordered_mailbox(sys.argv[1], pathlib.Path(temporary))
         test_large_mailbox(sys.argv[1], pathlib.Path(temporary))
         test_manual_retry(sys.argv[1], pathlib.Path(temporary))
         test_auth_pause(sys.argv[1], pathlib.Path(temporary))

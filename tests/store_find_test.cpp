@@ -3,7 +3,8 @@
 #include <limits>
 #include <utility>
 
-#include "mailai/store.h"
+#include "mailai/mail_read_store.h"
+#include "mailai/sqlite_database.h"
 #include "store_test_support.h"
 
 namespace {
@@ -12,7 +13,7 @@ using namespace store_test;
 constexpr std::array modes{OpenMode::read_only, OpenMode::read_write_create};
 
 void seed(const std::filesystem::path& path) {
-    expect(SqliteStore::open(path, OpenMode::read_write_create).has_value(),
+    expect(SqliteDatabase::open(path, OpenMode::read_write_create).has_value(),
         "test database should initialize");
     Database db(path);
     insert_account(db);
@@ -75,18 +76,19 @@ void test_full_details_and_owned_values() {
     for (auto mode : modes) {
         Mail saved;
         {
-            auto store = SqliteStore::open(path, mode);
-            expect(store.has_value(), "details database should reopen");
-            auto result = store->find(42);
+            auto database = SqliteDatabase::open(path, mode);
+            expect(database.has_value(), "details database should reopen");
+            MailReadStore mails{*database};
+            auto result = mails.find(42);
             expect(result.has_value(), "existing mail should be returned");
             saved = std::move(*result);
-            const auto repeated = store->find(42);
+            const auto repeated = mails.find(42);
             expect(repeated.has_value(), "successful query must leave the connection reusable");
             expect_full_mail(*repeated);
-            const auto raw = store->read_raw(42);
+            const auto raw = mails.read_raw(42);
             expect(raw && *raw == std::string{"a\0b", 3},
                 "raw MIME bytes are read as a BLOB, including embedded NUL");
-            const auto missing = store->read_raw(999);
+            const auto missing = mails.read_raw(999);
             expect(!missing && missing.error().code == ErrorCode::mail_not_found,
                 "raw lookup distinguishes missing mail");
         }
@@ -98,14 +100,15 @@ void test_absent_mail_empty_attachments_and_failed_parse() {
     TempDirectory directory;
     const auto path = directory.path() / "cases.sqlite3";
     seed(path);
-    auto store = SqliteStore::open(path, OpenMode::read_only);
-    expect(store.has_value(), "test database should open");
-    expect_error(store->find(0), ErrorCode::invalid_argument, 0);
-    expect_error(store->find(999), ErrorCode::mail_not_found, 999);
-    const auto empty = store->find(44);
+    auto database = SqliteDatabase::open(path, OpenMode::read_only);
+    expect(database.has_value(), "test database should open");
+    MailReadStore mails{*database};
+    expect_error(mails.find(0), ErrorCode::invalid_argument, 0);
+    expect_error(mails.find(999), ErrorCode::mail_not_found, 999);
+    const auto empty = mails.find(44);
     expect(empty.has_value() && empty->subject == "无附件的邮件" && empty->attachments.empty(),
         "mail without attachments should still succeed");
-    const auto failed = store->find(43);
+    const auto failed = mails.find(43);
     expect(failed.has_value() && failed->parse_state == ParseState::failed &&
                failed->parse_error == "test parse failure" && failed->subject == "(解析失败)" &&
                failed->body.empty() && !failed->historical,
@@ -129,15 +132,16 @@ void test_id_range_without_truncation() {
             (-1,'school','INBOX',100,51,'sender','negative sentinel','body',1,X'61','parsed');
     )sql");
     for (auto mode : modes) {
-        auto store = SqliteStore::open(path, mode);
-        expect(store.has_value(), "range database should reopen");
+        auto database = SqliteDatabase::open(path, mode);
+        expect(database.has_value(), "range database should reopen");
+        MailReadStore mails{*database};
         const auto largest = static_cast<MailId>(std::numeric_limits<std::int64_t>::max());
-        const auto found = store->find(largest);
+        const auto found = mails.find(largest);
         expect(found.has_value() && found->id == largest && found->subject == "largest",
             "INT64_MAX should remain a queryable mail ID");
-        expect_error(store->find(largest + 1), ErrorCode::mail_not_found, largest + 1);
+        expect_error(mails.find(largest + 1), ErrorCode::mail_not_found, largest + 1);
         const auto maximum = std::numeric_limits<MailId>::max();
-        expect_error(store->find(maximum), ErrorCode::mail_not_found, maximum);
+        expect_error(mails.find(maximum), ErrorCode::mail_not_found, maximum);
     }
 }
 
@@ -150,10 +154,11 @@ void test_queries_preserve_records() {
     const auto messages = db.rows("SELECT * FROM messages ORDER BY id");
     const auto attachments = db.rows("SELECT * FROM attachments ORDER BY mail_id,ordinal");
     for (auto mode : modes) {
-        auto store = SqliteStore::open(path, mode);
-        expect(store.has_value(), "database should open");
-        expect(store->find(42).has_value(), "details query should succeed");
-        expect_error(store->find(999), ErrorCode::mail_not_found, 999);
+        auto database = SqliteDatabase::open(path, mode);
+        expect(database.has_value(), "database should open");
+        MailReadStore mails{*database};
+        expect(mails.find(42).has_value(), "details query should succeed");
+        expect_error(mails.find(999), ErrorCode::mail_not_found, 999);
     }
     expect(db.catalog() == catalog && db.rows("SELECT * FROM messages ORDER BY id") == messages &&
                db.rows("SELECT * FROM attachments ORDER BY mail_id,ordinal") == attachments &&
@@ -165,19 +170,20 @@ void test_attachment_query_failure_and_recovery() {
     TempDirectory directory;
     const auto path = directory.path() / "recovery.sqlite3";
     seed(path);
-    auto store = SqliteStore::open(path, OpenMode::read_only);
-    expect(store.has_value(), "database should open before an external schema change");
+    auto database = SqliteDatabase::open(path, OpenMode::read_only);
+    expect(database.has_value(), "database should open before an external schema change");
+    MailReadStore mails{*database};
     Database db(path);
     const auto definition = db.text("SELECT sql FROM sqlite_schema WHERE name='attachments'");
     db.execute("DROP TABLE attachments");
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto failed = store->find(42);
+        const auto failed = mails.find(42);
         expect(!failed && failed.error().code == ErrorCode::storage_error &&
                    failed.error().stage == "storage.find",
             "failure of the second query should return an error and release its transaction");
     }
     db.execute(definition);
-    const auto recovered = store->find(42);
+    const auto recovered = mails.find(42);
     expect(recovered.has_value() && recovered->attachments.empty(),
         "query should recover after the test fixture restores the table");
     expect(
@@ -201,10 +207,11 @@ void test_invalid_stored_fields() {
         Database db(path);
         db.execute("PRAGMA ignore_check_constraints=ON");
         db.execute(mutation);
-        auto store = SqliteStore::open(path, OpenMode::read_only);
-        expect(store.has_value(), "opening checks structure rather than scanning every record");
+        auto database = SqliteDatabase::open(path, OpenMode::read_only);
+        expect(database.has_value(), "opening checks structure rather than scanning every record");
+        MailReadStore mails{*database};
         for (int attempt = 0; attempt < 2; ++attempt)
-            expect_error(store->find(42), ErrorCode::storage_error, 42);
+            expect_error(mails.find(42), ErrorCode::storage_error, 42);
     }
 }
 }  // namespace

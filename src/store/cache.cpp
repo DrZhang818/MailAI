@@ -35,17 +35,7 @@ Error cache_permission_error(const char* message) {
     return {ErrorCode::storage_error, message, std::nullopt, std::nullopt, "storage.directory"};
 }
 
-// 去掉末尾的空路径分量和当前目录分量，保留其他路径解析语义。
-std::filesystem::path normalized_directory(const std::filesystem::path& directory) {
-    auto target = directory;
-    while (target.filename().empty() || target.filename() == ".") {
-        const auto parent = target.parent_path();
-        if (parent.empty() || parent == target)
-            break;
-        target = parent;
-    }
-    return target;
-}
+using secure_fs::normalized_directory;
 
 // 打开缓存目录并检查归属与写权限。缓存目录沿用原有语义，允许最后一级为指向本人目录的
 // 符号链接；之后的文件操作都相对这个已检查的描述符进行。
@@ -166,13 +156,13 @@ Result<bool> inspect_cache_entry(int directory_fd, const char* name) {
 
 }  // namespace
 
-Result<std::optional<SqliteStore>> open_reader(const std::filesystem::path& directory) {
+Result<std::optional<SqliteDatabase>> open_reader(const std::filesystem::path& directory) {
     namespace errors = error_message::storage;
     const auto target = normalized_directory(directory);
     const auto directory_fd = secure_fs::open_directory(target, secure_fs::FollowLink::yes);
     if (!directory_fd) {
         if (directory_fd.error() == std::errc::no_such_file_or_directory)
-            return std::optional<SqliteStore>{};
+            return std::optional<SqliteDatabase>{};
         return std::unexpected(
             filesystem_error(errors::inspect_cache_failed, directory_fd.error()));
     }
@@ -180,7 +170,7 @@ Result<std::optional<SqliteStore>> open_reader(const std::filesystem::path& dire
     if (!database_exists)
         return std::unexpected(database_exists.error());
     if (!*database_exists)
-        return std::optional<SqliteStore>{};
+        return std::optional<SqliteDatabase>{};
     for (const auto* suffix : cache_sidecar_suffixes) {
         const auto name = std::string(cache_filename) + suffix;
         if (auto inspected = inspect_cache_entry(directory_fd->get(), name.c_str()); !inspected)
@@ -190,10 +180,10 @@ Result<std::optional<SqliteStore>> open_reader(const std::filesystem::path& dire
     auto path = resolve_checked_cache_path(target, directory_fd->get());
     if (!path)
         return std::unexpected(path.error());
-    auto store = SqliteStore::open(*path, OpenMode::read_only);
-    if (!store)
-        return std::unexpected(store.error());
-    return std::optional<SqliteStore>{std::move(*store)};
+    auto database = SqliteDatabase::open(*path, OpenMode::read_only);
+    if (!database)
+        return std::unexpected(database.error());
+    return std::optional<SqliteDatabase>{std::move(*database)};
 }
 
 Result<std::optional<Writer>> open_writer(
@@ -233,11 +223,11 @@ Result<std::optional<Writer>> open_writer(
         !same)
         return std::unexpected(same.error());
     // 文件已按私有权限准备完毕，若其间被移走，禁止 SQLite 再次创建。
-    auto store = SqliteStore::open(*path, OpenMode::read_write_existing);
-    if (!store)
-        return std::unexpected(store.error());
+    auto database = SqliteDatabase::open(*path, OpenMode::read_write_existing);
+    if (!database)
+        return std::unexpected(database.error());
 
-    return Writer{std::move(*lock), std::move(*store)};
+    return Writer{std::move(*lock), std::move(*database)};
 }
 
 }  // namespace mailai::cache

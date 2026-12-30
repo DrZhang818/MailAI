@@ -17,6 +17,11 @@ namespace mailai::error_message::cli {
 inline constexpr char inbox_usage[] =
     "Usage: inbox [--account <id|all>] [--sort id|time] [--limit N] [--offset N]";
 inline constexpr char account_required[] = "--account requires an account ID or all";
+inline constexpr char attachment_find_usage[] =
+    "Usage: attachment find [--name <text>] [--type <type>] [filters]";
+inline constexpr char attachment_usage[] =
+    "Usage: attachment list --mail <id> | attachment save --mail <id> --part <number> --dir "
+    "<directory>";
 inline constexpr char show_usage[] = "Usage: show <mail-id>";
 inline constexpr char invalid_id[] =
     "Mail ID must be a positive decimal integer in the unsigned 64-bit range";
@@ -24,10 +29,10 @@ inline constexpr char demo_command_required[] = "--demo requires inbox, find or 
 inline constexpr char unknown_command[] = "Unknown command; use --help for usage";
 inline constexpr char demo_sync_forbidden[] = "Synchronization is not available in demo mode";
 inline constexpr char sync_usage[] =
-    "Usage: sync [--history <count> | --all | --retry | --reparse]";
+    "Usage: sync [--account <id|all>] [--history <count> | --all | --retry | --reparse]";
 inline constexpr char invalid_history_count[] = "History count must be a positive decimal integer";
 inline constexpr char find_usage[] =
-    "Usage: find <keyword> [--sort id|time] [--limit N] [--offset N]";
+    "Usage: find [<keyword>] [filters] [--sort id|time] [--limit N] [--offset N]";
 inline constexpr char invalid_command[] = "Unknown command";
 inline constexpr char service_unavailable[] = "Requested mail service is unavailable";
 inline constexpr char execution_failed[] = "Application execution failed";
@@ -36,8 +41,9 @@ inline constexpr char execution_failed[] = "Application execution failed";
 
 namespace mailai::error_message::login_cli {
 
-inline constexpr char login_usage[] = "Usage: login [--advanced]";
-inline constexpr char logout_usage[] = "Usage: logout";
+inline constexpr char login_usage[] =
+    "Usage: login [--advanced] [--account <id>] | login --account <id> --env";
+inline constexpr char logout_usage[] = "Usage: logout [--account <id>]";
 inline constexpr char demo_forbidden[] = "Login and logout are not available in demo mode";
 inline constexpr char terminal_required[] = "Login requires an interactive macOS terminal";
 inline constexpr char input_cancelled[] = "Login input was cancelled";
@@ -60,6 +66,27 @@ inline constexpr char invalid_credential_reference[] =
     "MAILAI_PASSWORD_ENV must contain an environment variable name, not an assignment";
 
 }  // namespace mailai::error_message::config
+
+namespace mailai::error_message::accounts {
+
+inline constexpr char invalid_id[] =
+    "Use a lowercase account ID with letters, digits or underscores (1-64 characters, except all)";
+inline constexpr char usage[] =
+    "Usage: account list | account pause <id> | account resume <id> | status [--account <id>] | "
+    "doctor [--account <id>]";
+inline constexpr char shared_directory[] = "All saved accounts must share one cache directory";
+inline constexpr char paused[] = "Account paused. Run account resume <id> first";
+inline constexpr char signed_out[] = "Account signed out. Run login --account <id>";
+inline constexpr char missing_password[] = "Missing password environment variable: ";
+inline constexpr char invalid_ca[] = "Cannot read the configured IMAP CA file";
+inline constexpr char bad_cache[] =
+    "Cache directory must be writable, private and owned by the current user";
+inline constexpr char unavailable[] =
+    "No mailbox configuration. Run login or configure the IMAP environment";
+inline constexpr char mode_conflict[] =
+    "Log out this account before changing the credential source";
+
+}  // namespace mailai::error_message::accounts
 
 namespace mailai::error_message::login {
 
@@ -143,6 +170,20 @@ inline constexpr char readonly_initialization[] =
 
 }  // namespace mailai::error_message::storage
 
+namespace mailai::error_message::attachment {
+
+inline constexpr char unavailable[] = "Cannot read attachments from an unparsed message";
+inline constexpr char missing_part[] = "Attachment part not found";
+inline constexpr char mismatch[] = "Cached attachments do not match the message";
+inline constexpr char corrupt[] = "Malformed or truncated attachment data";
+inline constexpr char unsafe_name[] = "Unsafe attachment filename";
+inline constexpr char directory_failed[] = "Cannot open the attachment output directory";
+inline constexpr char exists[] = "Attachment destination already exists";
+inline constexpr char write_failed[] = "Cannot write attachment file";
+inline constexpr char cleanup_failed[] = "Cannot remove temporary attachment file";
+
+}  // namespace mailai::error_message::attachment
+
 namespace mailai::error_message::mime {
 
 inline constexpr char missing_part[] = "Missing MIME part";
@@ -196,7 +237,9 @@ inline constexpr char conflicting_uid_validity[] = "Conflicting IMAP UIDVALIDITY
 inline constexpr char invalid_search_uid[] = "Invalid UID in IMAP SEARCH response";
 inline constexpr char missing_uid_validity[] = "Missing IMAP UIDVALIDITY response";
 inline constexpr char invalid_discovery[] = "Invalid IMAP discovery settings";
-inline constexpr char missing_exists[] = "Missing or invalid IMAP EXISTS count";
+inline constexpr char invalid_exists[] = "Invalid IMAP EXISTS count";
+inline constexpr char invalid_inbox_status[] = "Missing or invalid IMAP INBOX status";
+inline constexpr char inconsistent_search[] = "IMAP sequence search disagrees with mailbox count";
 inline constexpr char missing_search[] = "Missing IMAP SEARCH response";
 inline constexpr char snapshot_options_failed[] = "Cannot configure IMAP snapshot request";
 inline constexpr char snapshot_request_failed[] = "IMAP snapshot request failed";

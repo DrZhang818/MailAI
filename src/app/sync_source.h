@@ -17,7 +17,8 @@ struct MailSource {
     std::function<std::int64_t()> now{};
 };
 
-Result<SyncSummary> sync_inbox(SqliteStore& store,
+Result<SyncSummary> sync_inbox(AccountStore& accounts,
+    SyncStore& sync,
     const RuntimeConfig& config,
     const MailSource& source,
     std::int64_t attempted_at,
