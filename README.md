@@ -1,8 +1,8 @@
 # MailAI
 
 MailAI is a C++23 command-line mail assistant in development. It supports
-incremental IMAP synchronization, MIME parsing, SQLite storage, and offline
-mail browsing. A separate demo mode provides fictional emails for exploration.
+multi-account IMAP synchronization, MIME parsing, SQLite storage, offline
+search and attachment export. A separate demo mode provides fictional emails for exploration.
 
 ## Current status
 
@@ -10,11 +10,13 @@ The CLI can:
 
 - Sign in interactively on macOS and remember mailbox settings and the cache
   location across terminal sessions. Save the password in macOS Keychain.
-- Synchronize the configured INBOX into the local SQLite cache.
+- Synchronize several INBOXes into a shared cache, pause individual accounts,
+  inspect sync status and diagnose local settings.
 - List cached messages or filter them by account without connecting to IMAP.
 - Display messages by ascending stable local ID and search cached sender,
   subject, and body text.
 - Show a message by its stable local ID, including attachments and parsing status.
+- List and save individual attachments from the local cache while offline.
 - Browse the original fictional messages using `--demo`.
 - Report invalid arguments, unknown accounts, and missing messages.
 
@@ -28,7 +30,7 @@ can register pending messages, save fetched messages and parsing results, record
 failures and synchronization outcomes, and handle UIDVALIDITY changes. These
 functions are coordinated by the `sync_inbox` service, which reads the INBOX
 snapshot, schedules the newest 20 messages on the first synchronization or
-after a UIDVALIDITY change, and processes new and pending messages in UID order.
+after a UIDVALIDITY change, and processes new and pending messages.
 Successful messages stay cached. Pending jobs and their retry deadlines
 survive a restart. The IMAP client uses read-only fetching.
 Explicit history backfill can schedule a limited number of older uncached
@@ -128,8 +130,9 @@ By default, `inbox`, `find`, and `show` read the local cache without requiring a
 or a network connection. An absent cache is an empty inbox, not sample data.
 Use an ID displayed by `inbox` with `show`. Demo mode cannot run `sync`.
 
-The CLI defaults to ascending local ID. Use `--sort time` for newest first,
-with ascending IDs for ties. Both list commands apply filters before sorting
+`inbox` defaults to newest receipt time first, with ascending local IDs for ties.
+Use `--sort id` to list by ascending ID. Searches default to ID order and
+accept `--sort time` for newest first. Both list commands apply filters before sorting
 and paging. `--offset` skips rows, starting at zero. Without `--limit`, all
 remaining rows are returned. The demo and SQLite use the same ordering.
 
@@ -142,6 +145,133 @@ downloaded from remote URLs; embedded image data remains in the original MIME.
 Interactive terminals use colored headers and
 dividers; set `NO_COLOR` to disable color. Historical mail is labeled only
 when it belongs to a retired UIDVALIDITY range; it remains available locally.
+
+### Install the CLI
+
+After building, install both `mailai` and the original `mail_assistant` in a
+prefix you choose. The original build-tree command also remains available.
+
+```sh
+cmake --install build/debug --prefix "$PWD/build/p0-install"
+export PATH="$PWD/build/p0-install/bin:$PATH"
+mailai --help
+mailai --demo find --account qq
+```
+
+### Search cached mail and attachments
+
+```sh
+mailai find "考试" --account school --since 30d --has-attachment
+mailai find --from teacher --subject "实验" --attachment-type pdf --sort time --limit 10
+mailai inbox --since 2026-12-01 --until 2027-01-01 --no-attachment
+mailai find --min-size 1MiB --max-size 5MiB --offset 10 --limit 10
+mailai attachment find --name "报告" --type pdf --min-size 100KB
+mailai attachment find --account qq --type 'image/*' --since 24h
+```
+
+`find` accepts a keyword, filters, or both. All conditions apply before sorting
+and pagination. Use `--from` and `--subject` for literal substrings. Dates use
+midnight UTC, with an inclusive `--since` and exclusive `--until`. You can
+also give Unix seconds or a duration such as `30d` or `24h` before the current
+time. Displayed timestamps use local time.
+
+For mail results, `--min-size` and `--max-size` refer to the complete raw
+message. `--attachment-name`, `--attachment-type`, `--min-attachment-size`
+and `--max-attachment-size` must match the same file. A message appears once
+even if several files match. Choose `--has-attachment` or `--no-attachment`
+to filter by presence.
+
+`attachment find` lists individual files with their account, subject and
+`--mail` and `--part` values for saving. Here `--name` and `--type` select
+attachments and size limits apply to decoded file bytes. Types can be exact
+MIME types, families like `image/*`, or a subtype or extension like `pdf`.
+Size limits include both endpoints. Bare numbers count bytes. Supported
+suffixes are B, KB, MB, GB, KiB, MiB and GiB.
+
+### Manage several accounts
+
+```sh
+mailai login --account school
+mailai login --account qq
+mailai account list
+mailai sync
+mailai sync --account school --history 50
+mailai account pause qq
+mailai status
+mailai account resume qq
+mailai sync --account qq
+mailai doctor --account school
+mailai logout --account qq
+```
+
+On macOS, interactive login verifies each mailbox and keeps its credential in
+Keychain. If an existing login already uses `school`, add just `qq`. The first
+profile keeps `login.conf` and its original Keychain entry. Additional profiles
+use `account-<id>.conf` in the same private configuration directory. New IDs
+use 1–64 lowercase ASCII letters, digits or underscores. `all` is reserved.
+All saved accounts share one cache directory. Local mail IDs are unique across
+accounts, and the unified inbox shows the source account.
+
+Without explicit mailbox environment settings, `sync` processes enabled
+accounts in sequence. A failure leaves the next account eligible to run.
+`--account all` selects all accounts. `--all` retains its history-backfill
+meaning. For server authentication failures, fix the credential, then run
+`mailai sync --account qq --retry` for the affected ID. A manual pause
+survives restarts and retries until `account resume`. Paused and signed-out
+accounts retain offline access, including `sync --account qq --reparse`.
+Plain `logout` signs out the first profile. Log out the selected account before
+changing its credential source.
+
+For scripted use on Linux or macOS, supply the password through an environment
+variable named for the account, such as `MAILAI_QQ_PASSWORD` for `qq`. Keep
+it available for future syncs and scope the mailbox identity to the login
+command. For example, after supplying the credential through your secret
+manager, register the nonsecret settings with this command.
+
+```sh
+MAILAI_EMAIL=user@example.test MAILAI_IMAP_HOST=imap.example.test \
+  MAILAI_IMAP_USER=user@example.test mailai login --account qq --env
+```
+
+The saved profile records the credential source. It contains neither the
+password nor a user-supplied credential reference. For one-off environment
+syncs, the explicit configuration rules below still apply.
+
+### Check local configuration and sync status
+
+`mailai status [--account <id>]` works offline without a password. It reports
+the last attempt and last fully successful sync, pending jobs with recorded
+errors, message count, and total raw MIME bytes per account. The byte count
+excludes SQLite metadata, indexes, journals and backups. Authentication pauses
+are shown separately from message failures.
+
+`mailai doctor [--account <id>]` checks cache access and account settings
+locally. For active accounts it checks configured CA files, credential
+availability and the cached server identity. Keychain access may prompt on
+macOS. The command does not connect to IMAP or validate a password remotely.
+Use `status` for a credential-free inspection.
+
+### Save a cached attachment
+
+Use the local ID from `inbox` or `find`. For example, to save the first attachment
+of message 42 into a directory you control, run the following commands.
+
+```sh
+./build/debug/mail_assistant attachment list --mail 42
+mkdir -p ./materials
+./build/debug/mail_assistant attachment save --mail 42 --part 1 --dir ./materials
+```
+
+Both `show` and `attachment list` number attachments from 1. Unnamed files
+use `attachment-<number>.bin`. Choose a separate directory to keep two files
+with the same name. The output directory must already exist, support hard
+links and have a real directory as its last component. Path-like filenames,
+existing files and destination symlinks are rejected.
+
+These commands use the read-only cache, including version 1. Saving checks
+the attachment sequence, names, media types and decoded sizes against the
+original MIME message before writing. It requires no login, network access or
+AI service. The CLI never opens the saved file.
 
 ### Interactive login on macOS
 
@@ -231,7 +361,14 @@ remaining mail. Existing messages and pending jobs do not count against
 the backfill quota.
 
 The first search asks for the highest UID and checks the server's UIDVALIDITY.
-When the mailbox has not changed, ordinary sync needs no second search.
+On servers that report the highest UID, an unchanged mailbox needs no second search.
+If the wildcard UID query returns zero or multiple UIDs for a nonempty mailbox
+(as observed with QQ), MailAI checks the final sequence number. For a partial
+window it expands a date search from the past week and compares INTERNALDATE
+values in batches of up to 100. It downloads missing recent messages first
+even when their UIDs fall below the saved cursor. Existing local IDs stay
+unchanged. Use `mailai inbox --account qq --limit 20` for just the latest 20.
+
 New mail is requested by UID range. Initial sync and backfill use message
 sequence numbers only to select a window, then persist the returned UIDs.
 A limited backfill expands the window by the number of local records and
@@ -253,8 +390,9 @@ avoid lowercasing the text. Matching still scans candidate rows, so a
 large body search can take longer than a list query.
 
 `inbox --account all` is equivalent to `inbox`. An absent cache produces an empty
-list. Filtering by a specific account in that cache returns `unknown_account`,
-just as it would in an empty database. The `show` argument is the
+list. Saved accounts with no synced messages also return an empty list.
+An ID absent from both the selected cache and its saved profiles returns
+`unknown_account`. The `show` argument is the
 message ID, not a row number. It must be a positive decimal integer in the
 unsigned 64-bit range. Successful output goes to stdout; errors go to stderr.
 
@@ -263,7 +401,7 @@ unsigned 64-bit range. Successful output goes to stdout; errors go to stderr.
 | 0 | Success, including help or an empty result |
 | 1 | Query or execution failure |
 | 2 | Invalid command-line arguments |
-| 3 | Partial synchronization success |
+| 3 | Partial synchronization success across messages or accounts |
 
 ## Verify a live mailbox
 
@@ -299,7 +437,10 @@ ctest --test-dir build/debug --output-on-failure
 
 CTest covers the in-memory inbox and CLI, configuration parsing, SQLite
 lifecycle and queries, synchronization bookkeeping, message writes, and a CLI
-smoke test.
+smoke test. The `accounts` test runs two synthetic TLS mailboxes and checks
+authentication failure isolation, pauses, logout and scoped reprocessing.
+The `search`, `attachment` and `install_cli` tests cover offline searches,
+safe exports and both installed command names.
 
 The `sqlite_context` test also covers SQL parameter binding, statement reuse,
 and error handling. The `data_dir_lock` test covers process contention,
@@ -349,7 +490,7 @@ The executable entry point is `src/main.cpp`, while implementation files are
 grouped by responsibility:
 
 - `src/cli/`: command-line arguments, login prompts, and terminal output.
-- `src/app/` assembles command services and coordinates synchronization.
+- `src/app/` exposes application operations and coordinates synchronization.
   [Sync policies](src/sync_policy.h) define retry eligibility, backoff and
   recovery hints shared by the sync service and storage layer.
 - `src/config/`: runtime configuration, remembered login profiles, and Keychain access.
@@ -364,7 +505,15 @@ stay beside their implementations.
 
 ## Storage notes
 
-Storage operations share `SqlContext` for parameter binding, query execution,
+`SqliteDatabase` owns the connection and handles configuration, schema checks,
+backups and migrations. Runtime operations construct the stores they need against
+that same database. `AccountStore` handles identity and status, `MailReadStore`
+reads cached mail and attachments, and `SyncStore` manages scheduling, pending
+jobs and sync writes. The stores borrow the database for the duration of the
+operation. A writer acquires the directory lock before opening the database and
+releases it after the connection closes.
+
+Storage operations use the internal `SqlContext` for parameter binding, query execution,
 and error context. Its `query_one` and `query_all` operations use named decoders
 to turn SQL rows into owned C++ values. `SqlRow` checks column types, NULLs,
 integer ranges, and booleans before copying those values. Business mappings
@@ -386,8 +535,7 @@ job within one transaction. Discovery similarly groups mailbox-range changes,
 the discovery cursor, and new jobs. Shared sync-state reads use the calling
 operation's error context.
 
-`SqliteStore` is used by the runtime services for local cache queries and
-synchronization. Read-only queries accept validated v1 and v2 caches,
+Read-only queries accept validated v1 and v2 caches,
 including the account-table layout from `d0c9410`. A write command upgrades
 v1 to v2, adding retry counters, deadlines and authentication pause state.
 Before upgrading, SQLite's online backup API snapshots committed data,
@@ -403,6 +551,10 @@ for upgrade rules and the legacy layout.
 
 ## Project documentation
 
+- [Maintenance architecture map](docs/architecture.md), covering current modules,
+  data flows, invariants, and change entry points
+- [Roadmap](docs/superpowers/plans/roadmap.md), [P0 acceptance](docs/superpowers/plans/p0-daily-mail/progress.md)
+  and [offline attachment export](docs/superpowers/plans/p0-attachments/progress.md)
 - [Project design](docs/superpowers/specs/mail-ai-assistant-design.md)
 - [Synchronization reliability plan](docs/superpowers/plans/phase-02-reliability/plan.md)
   and [progress](docs/superpowers/plans/phase-02-reliability/progress.md)
